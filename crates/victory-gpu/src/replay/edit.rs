@@ -370,6 +370,13 @@ struct Batch {
 /// the last wait). `careful`: before indirect dispatches too, with
 /// dispatches since the last wait. `compute`: the pipelines that are compute
 /// ones. The tables go to `jobs` (the contents of [`BATCH_JOBS`]).
+///
+/// A capture's own batches ([`crate::indirect::batch`]) are left as they
+/// are. Clamps of arguments the title reads in place are batched too, which
+/// the port keeps alone (they may name records its culling passes write
+/// after the pass would have read them, `draw::in_place_alone`, POPIN.md):
+/// the picture is one frame's, and the time bounds what keeping them alone
+/// costs.
 pub fn batch_clamps(
     cmds: Vec<Cmd>,
     psos: &HashSet<u32>,
