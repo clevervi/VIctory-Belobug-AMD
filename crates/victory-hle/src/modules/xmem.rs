@@ -1464,6 +1464,31 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     true
 }
 
+/// The identity of each 64 KiB page of `[at, at + len)`: the section whose
+/// memory it shows and its page in it, or `None` where the title shows no
+/// page. What a card tile per physical page could be shared by.
+pub fn page_identities(at: u64, len: u64) -> Vec<Option<(u64, u64)>> {
+    // Called from the threads that copy title memory, which may hold the
+    // remapping lock while the title's mapping calls hold this one: never
+    // wait for it (a try that fails notes nothing; the next copy asks
+    // again).
+    let Ok(atlas) = PHYSICAL.try_lock() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity((len / PAGE as u64) as usize);
+    let mut a = at as usize;
+    let end = a.saturating_add(len as usize);
+    while a < end {
+        out.push(
+            atlas
+                .slice_at(a)
+                .map(|s| (Arc::as_ptr(&s.section) as u64, s.index as u64)),
+        );
+        a += PAGE;
+    }
+    out
+}
+
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);

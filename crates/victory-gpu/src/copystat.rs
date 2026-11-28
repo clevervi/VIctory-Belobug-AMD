@@ -936,6 +936,19 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    #[cfg(feature = "diagnostics")]
+    {
+        let pages = crate::resource::pages_stats();
+        if pages.0 > 0 {
+            tracing::info!(
+                "pages behind the host copies noted: {} ({} showed no mapped page); distinct physical pages behind them: {} ({:.0} MB at 64 KiB each)",
+                pages.0,
+                pages.2,
+                pages.1,
+                mb(pages.1 * (64 << 10)),
+            );
+        }
+    }
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()

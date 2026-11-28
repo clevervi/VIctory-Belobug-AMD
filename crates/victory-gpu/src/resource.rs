@@ -1046,6 +1046,62 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
 }
 
+/// The physical identity of each 64 KiB page of `[at, at + len)`: the
+/// section it shows and the page's index in it, or `None` where the title
+/// shows no page. The pages behind the title's views are what one card tile
+/// could be shared by (`VICTORY_TILE_PAGES=1`).
+pub type PageWalker = fn(u64, u64) -> Vec<Option<(u64, u64)>>;
+static PAGE_WALKER: std::sync::OnceLock<PageWalker> = std::sync::OnceLock::new();
+
+/// Names the runtime's walker of the pages behind title memory.
+pub fn use_page_walker(walker: PageWalker) {
+    let _ = PAGE_WALKER.set(walker);
+}
+
+/// Whether host copies' pages are counted (`VICTORY_TILE_PAGES=1`; off by
+/// default).
+fn pages_counted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILE_PAGES").is_some_and(|v| v == "1"))
+}
+
+/// Pages of host copies noted, the distinct physical pages behind them and
+/// the pages that showed none.
+static PAGES: std::sync::LazyLock<
+    std::sync::Mutex<(u64, std::collections::HashSet<(u64, u64)>, u64)>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashSet::new(), 0)));
+
+/// Notes the pages of a host copy of `[start, start + len)`: how many, and
+/// which physical page each shows. Called when a copy is made.
+pub(crate) fn note_pages(start: u64, len: u64) {
+    if !pages_counted() {
+        return;
+    }
+    let Some(walk) = PAGE_WALKER.get().copied() else {
+        return;
+    };
+    let ids = walk(start, len);
+    let mut seen = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0 += ids.len() as u64;
+    for id in ids {
+        match id {
+            Some(id) => {
+                seen.1.insert(id);
+            }
+            None => seen.2 += 1,
+        }
+    }
+}
+
+/// The pages noted so far, the distinct physical pages behind them and the
+/// pages that showed none (zeros unless `VICTORY_TILE_PAGES=1`). The memory
+/// line that prints them exists in diagnostics builds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pages_stats() -> (u64, u64, u64) {
+    let seen = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    (seen.0, seen.1.len() as u64, seen.2)
+}
+
 /// Allocation attributes for resource memory: allocator id, page size
 /// (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment as log2
 /// (bits 24-28) and memory type (bits 29-32: write-combined for GPU-only
