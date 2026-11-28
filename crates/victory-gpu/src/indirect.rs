@@ -526,6 +526,7 @@ fn record_clamp_as(
     // earlier execution's reads of the scratch buffer; nothing else writes it.
     // Diagnostics: counted; `VICTORY_BARRIER_TEST=indirect` leaves the two
     // waits for every earlier shader write out (the state changes stay).
+    // The trailing wait is left out by default ([`tail_barrier`]).
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
@@ -545,6 +546,7 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    let tail_skip = usize::from(!waits || !tail_barrier());
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -558,9 +560,25 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[tail_skip..]);
     }
     true
+}
+
+/// Whether a single clamp ends with a wait for every shader write before
+/// it, as well as `dst`'s move to `INDIRECT_ARGUMENT`
+/// (`VICTORY_CLAMP_TAIL_BARRIER=1`; off by default). Nothing needs it: the
+/// clamp writes only `dst` and the budget. `dst`'s records are ordered by
+/// its own transition. The budget's readers each wait first: the next
+/// clamp's leading global UAV barrier ([`record_clamp_as`]), the batched
+/// pass's ([`batch::record`], which already ends without one), the card's
+/// copy's move to `COPY_SOURCE` at the list's close
+/// (`HostList::card_budget_out`), and the CPU's read of the mapped words
+/// once the list has run (`HostList::budget`). Each clamp paid a full GPU
+/// drain for it, 1,828 of them a frame in world.
+fn tail_barrier() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CLAMP_TAIL_BARRIER"))
 }
 
 /// The batched clamp's pipeline ([`batch`]).
