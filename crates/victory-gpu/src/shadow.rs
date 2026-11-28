@@ -128,6 +128,25 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// With [`tile_buffers`]: the buffer pool's runs the card side's tiles
+    /// came from; given back when the card side drops (after
+    /// `Shadow::buffer`, the reserved buffer that mapped them, which is
+    /// declared before `card`).
+    _tiles: Option<TileRun>,
+}
+
+/// Runs of the buffer pool behind a tile-mapped card side; giving them back
+/// when it drops is safe only after the reserved buffer that mapped them
+/// went: `Shadow::buffer` is declared before `card`, so it does.
+struct TileRun {
+    index: usize,
+    runs: Vec<(u32, u32)>,
+}
+
+impl Drop for TileRun {
+    fn drop(&mut self) {
+        crate::tiles::give_back_buffer(self.index, &self.runs);
+    }
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -459,6 +478,66 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// Whether big title buffers whose copy fits one buffer-pool heap take the
+/// card's side in the heap's tiles, mapped to a reserved buffer instead of
+/// a committed one (`VICTORY_TILE_BUFFERS=1`; off by default). The copy is
+/// still the same: the tile path is the port's first, measured before the
+/// pool is asked for more.
+fn tile_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TILE_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// [`card_room_for`]'s counterpart in the buffer pool's tiles: a reserved
+/// buffer for a copy of `size` bytes with the pool's runs mapped to it, and
+/// the runs to give back when the card side goes.
+fn tile_card_for(size: u64) -> Option<(ID3D12Resource, TileRun)> {
+    use crate::tiles::{HEAP_TILES, TILE};
+    if !tile_buffers() || !cards() {
+        return None;
+    }
+    if size == 0 || !size.is_multiple_of(TILE) || size > u64::from(HEAP_TILES) * TILE {
+        return None;
+    }
+    // The first step is the big copies (the ones the log calls large): the
+    // small ones are thousands, and each tile-mapped copy is one more
+    // reserved buffer and mapping.
+    if size < 16 << 20 {
+        return None;
+    }
+    let (least, most) = card_limits();
+    if size < least || size >= 1 << 30 {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * hundredths
+    {
+        return None;
+    }
+    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let flags =
+        windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let Some(buffer) = crate::tiles::reserved_buffer(&host.device, size, flags) else {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    let Some((heap, index, runs)) = crate::tiles::take_buffer(&host.device, (size / TILE) as u32)
+    else {
+        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        return None;
+    };
+    crate::tiles::give_buffer_tiles(host.queue(), &buffer, &heap, &runs);
+    Some((buffer, TileRun { index, runs }))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -4726,6 +4805,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                _tiles: None,
             });
         }
         let shadow = Arc::new(shadow);
@@ -4882,6 +4962,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
+            _tiles: None,
         });
         Some(shadow)
     }
@@ -5288,37 +5369,61 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
+        // memory, and the one just made is the CPU's side. With
+        // `VICTORY_TILE_BUFFERS=1` and a copy that fits one pool heap, the
+        // card's side is a reserved buffer mapped to the pool's tiles.
+        let (buffer, card) = if let Some((on_card, run)) = tile_card_for(size) {
+            crate::host::name(&on_card, || {
+                format!("title buffer {:#x}+{len:#x} in the pool's tiles", key.0)
+            });
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a buffer's copy is in the card's tiles"
+            );
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
                 touched: Default::default(),
-                    size,
-                };
-                (on_card, Some(card))
-            }
-            None => {
-                // The card had no room for it: the title's memory itself may
-                // stand in for the copy (`VICTORY_INPLACE=2`, level 2): no
-                // bytes are kept twice, and the card reads the title's. Only
-                // when the memory is private and committed whole; else the
-                // copy, as before.
-                if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-                    entry.shadow =
-                        Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
-                    return entry.shadow.clone();
+                size,
+                _tiles: Some(run),
+            };
+            (on_card, Some(card))
+        } else {
+            match card_for(size) {
+                Some(on_card) => {
+                    crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                    tracing::info!(
+                        start = format_args!("{:#x}", key.0),
+                        len,
+                        "a buffer's host copy is in the card's memory"
+                    );
+                    let card = Card {
+                        staging: buffer,
+                        before: Mutex::default(),
+                        dirty: Mutex::default(),
+                        sent: Mutex::default(),
+                        touched: Default::default(),
+                        size,
+                        _tiles: None,
+                    };
+                    (on_card, Some(card))
                 }
-                (buffer, None)
+                None => {
+                    // The card had no room for it: the title's memory itself may
+                    // stand in for the copy (`VICTORY_INPLACE=2`, level 2): no
+                    // bytes are kept twice, and the card reads the title's. Only
+                    // when the memory is private and committed whole; else the
+                    // copy, as before.
+                    if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+                        entry.shadow =
+                            Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+                        return entry.shadow.clone();
+                    }
+                    (buffer, None)
+                }
             }
         };
         // SAFETY: a live buffer.
@@ -5553,6 +5658,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        _tiles: None,
     });
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
@@ -5642,6 +5748,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                _tiles: None,
             };
             (on_card, Some(card))
         }

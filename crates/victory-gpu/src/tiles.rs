@@ -57,11 +57,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::host::host;
 
 /// The card's tile: 64 KiB.
-const TILE: u64 = 64 << 10;
+pub(crate) const TILE: u64 = 64 << 10;
 
 /// Tiles in one heap of the pool (64 MiB). The largest level given is a
 /// 4096x4096 one of one byte a texel: 256 tiles.
-const HEAP_TILES: u32 = 1024;
+pub(crate) const HEAP_TILES: u32 = 1024;
 
 /// Since the start, or now: such textures alive; the bytes all their
 /// levels would take; the bytes of the tiles given to them; the bytes of
@@ -234,6 +234,152 @@ fn give_back(index: usize, runs: &[(u32, u32)]) {
         pool[index] = None;
         STATS[3].fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
         STATS[8].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The pool's heaps for buffers: a buffer's tiles need a heap the runtime
+/// lets buffers use (`ALLOW_ONLY_BUFFERS`); mapping a buffer's tiles from
+/// one made for textures removes the device.
+static BUFFER_POOL: Mutex<Vec<Option<Heap>>> = Mutex::new(Vec::new());
+/// The bytes of the buffer pool's heaps.
+static BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// [`take`]'s counterpart for buffers: `count` tiles of a buffer heap.
+pub(crate) fn take_buffer(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u32, u32)>)> {
+    if count == 0 || count > HEAP_TILES {
+        return None;
+    }
+    let mut pool = BUFFER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let found = pool.iter().position(|h| h.as_ref().is_some_and(|h| h.free_tiles() >= count));
+    let index = match found {
+        Some(index) => index,
+        None => {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: u64::from(HEAP_TILES) * TILE,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            let mut made: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation; the out pointer is ours.
+            if let Err(e) = unsafe { device.CreateHeap::<ID3D12Heap>(&raw const desc, &raw mut made) } {
+                tracing::warn!(error = %e, "no heap for buffer tiles: those buffers stay copies");
+                return None;
+            }
+            let fresh = Heap {
+                heap: made?,
+                free: vec![(0, HEAP_TILES)],
+            };
+            BUFFER_BYTES.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            match pool.iter().position(Option::is_none) {
+                Some(index) => {
+                    pool[index] = Some(fresh);
+                    index
+                }
+                None => {
+                    pool.push(Some(fresh));
+                    pool.len() - 1
+                }
+            }
+        }
+    };
+    let h = pool[index].as_mut()?;
+    let mut runs = Vec::new();
+    let mut left = count;
+    while left > 0 {
+        let &(start, tiles) = h.free.first()?;
+        let part = tiles.min(left);
+        runs.push((start, part));
+        if part == tiles {
+            h.free.remove(0);
+        } else {
+            h.free[0] = (start + part, tiles - part);
+        }
+        left -= part;
+    }
+    Some((h.heap.clone(), index, runs))
+}
+
+/// Gives the runs of [`take_buffer`]'s heap back, as [`give_back`] does.
+pub(crate) fn give_back_buffer(index: usize, runs: &[(u32, u32)]) {
+    let mut pool = BUFFER_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(h)) = pool.get_mut(index) else {
+        return;
+    };
+    h.free.extend_from_slice(runs);
+    h.free.sort_unstable();
+    let mut joined: Vec<(u32, u32)> = Vec::with_capacity(h.free.len());
+    for &(from, tiles) in &h.free {
+        match joined.last_mut() {
+            Some(last) if last.0 + last.1 == from => last.1 += tiles,
+            _ => joined.push((from, tiles)),
+        }
+    }
+    h.free = joined;
+    if h.free_tiles() == HEAP_TILES && pool.iter().flatten().count() > 1 {
+        pool[index] = None;
+        BUFFER_BYTES.fetch_sub(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+    }
+}
+
+/// A reserved buffer of `bytes`, no memory of its own until
+/// [`give_buffer_tiles`] gives it some.
+pub(crate) fn reserved_buffer(device: &ID3D12Device, bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> Option<ID3D12Resource> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    };
+    let mut out: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; the out pointer is ours.
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut out).ok()? };
+    out
+}
+
+/// Gives `buffer` the `runs` of `heap` (from [`take_buffer`]), from the
+/// buffer's first tile on.
+pub(crate) fn give_buffer_tiles(queue: &ID3D12CommandQueue, buffer: &ID3D12Resource, heap: &ID3D12Heap, runs: &[(u32, u32)]) {
+    let at = D3D12_TILED_RESOURCE_COORDINATE {
+        X: 0,
+        Y: 0,
+        Z: 0,
+        Subresource: 0,
+    };
+    let size = D3D12_TILE_REGION_SIZE {
+        NumTiles: runs.iter().map(|run| run.1).sum(),
+        ..Default::default()
+    };
+    let flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
+    let starts: Vec<u32> = runs.iter().map(|run| run.0).collect();
+    let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
+    // SAFETY: a live reserved buffer and heap; the arrays live through the
+    // call and their counts add up to the region.
+    unsafe {
+        queue.UpdateTileMappings(
+            buffer,
+            1,
+            Some(&at),
+            Some(&size),
+            heap,
+            runs.len() as u32,
+            Some(flags.as_ptr()),
+            Some(starts.as_ptr()),
+            Some(counts.as_ptr()),
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
     }
 }
 
@@ -1611,74 +1757,13 @@ void look() {
         }
         // SAFETY: the write is done and the buffer stays live.
         unsafe { staging.Unmap(0, None) };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Alignment: 0,
-            Width: TILE,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+        let Some(reserved) = reserved_buffer(&rig.device, TILE, D3D12_RESOURCE_FLAG_NONE) else {
+            panic!("no reserved buffer");
         };
-        let mut reserved: Option<ID3D12Resource> = None;
-        // SAFETY: plain reserved buffer creation on the rig's device.
-        unsafe {
-            rig.device
-                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
-                .unwrap();
-        }
-        let reserved = reserved.unwrap();
-        // A buffer's tiles come from a heap the runtime lets buffers use
-        // (`ALLOW_ONLY_BUFFERS`); the textures' pool says only textures.
-        let heap_desc = D3D12_HEAP_DESC {
-            SizeInBytes: TILE,
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        let Some((heap, pool_index, runs)) = take_buffer(&rig.device, 1) else {
+            panic!("no tile of the buffer pool");
         };
-        let mut made: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation of a heap of one buffer tile.
-        unsafe {
-            rig.device
-                .CreateHeap::<ID3D12Heap>(&raw const heap_desc, &raw mut made)
-                .unwrap();
-        }
-        let heap = made.unwrap();
-        let at = D3D12_TILED_RESOURCE_COORDINATE {
-            X: 0,
-            Y: 0,
-            Z: 0,
-            Subresource: 0,
-        };
-        let size = D3D12_TILE_REGION_SIZE {
-            NumTiles: 1,
-            ..Default::default()
-        };
-        let flags = [D3D12_TILE_RANGE_FLAG_NONE];
-        let starts = [0u32];
-        let counts = [1u32];
-        // SAFETY: the reserved buffer and the heap are live; the three
-        // arrays live through the call and their one count is the region.
-        unsafe {
-            rig.queue.UpdateTileMappings(
-                &reserved,
-                1,
-                Some(&at),
-                Some(&size),
-                &heap,
-                1,
-                Some(flags.as_ptr()),
-                Some(starts.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        give_buffer_tiles(&rig.queue, &reserved, &heap, &runs);
         rig.check("the buffer's tile given");
         let readback = rig.buffer(
             D3D12_HEAP_TYPE_READBACK,
@@ -1714,6 +1799,7 @@ void look() {
         }
         // SAFETY: the read is done and the buffer stays live.
         unsafe { readback.Unmap(0, None) };
+        give_back_buffer(pool_index, &runs);
         rig.step = "the reserved buffer";
         rig.check("the end");
         eprintln!("reserved buffer of {TILE} bytes: one tile given, the copy read back whole");
