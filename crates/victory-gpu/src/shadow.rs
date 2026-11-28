@@ -5271,8 +5271,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let size = len.next_multiple_of(1 << 16);
         // In place, if asked for and the memory can be opened
         // (`crate::inplace::place_for`): the buffer is the title's own
-        // memory. Not the big ones `cards` puts in the card's memory: those
-        // are read too often to stay in the PC's.
+        // memory. The big ones `cards` puts in the card's memory are read
+        // too often to stay in the PC's; one the card has no room for is
+        // tried in place below, before a second copy is kept.
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
@@ -5306,7 +5307,19 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 };
                 (on_card, Some(card))
             }
-            None => (buffer, None),
+            None => {
+                // The card had no room for it: the title's memory itself may
+                // stand in for the copy (`VICTORY_INPLACE=2`, level 2): no
+                // bytes are kept twice, and the card reads the title's. Only
+                // when the memory is private and committed whole; else the
+                // copy, as before.
+                if let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+                    entry.shadow =
+                        Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+                    return entry.shadow.clone();
+                }
+                (buffer, None)
+            }
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
