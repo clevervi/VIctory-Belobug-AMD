@@ -27,7 +27,8 @@ param(
     [switch]$Overlay,
     [string]$Keys = '25:Enter,33:X,41:Enter,49:X,57:Enter',
     [int]$SampleInterval = 5,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    [string]$Out
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,7 +58,7 @@ $Exe = (Resolve-Path $Exe).Path
 
 # Output directory strictly outside the repository.
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$outDir = Join-Path $env:TEMP "victory-diag-$stamp"
+$outDir = if ($Out) { $Out } else { Join-Path $env:TEMP "victory-diag-$stamp" }
 New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 $stdoutPath = Join-Path $outDir 'stdout.log'
 $stderrPath = Join-Path $outDir 'stderr.log'
@@ -200,7 +201,7 @@ public static class VictoryWinShow {
 
 $argsList = @('run', '--console', $Console, $Exe, '--execute')
 $samples = [System.Collections.Generic.List[object]]::new()
-"elapsed_s,ws_mib,private_mib,free_ram_mib,free_commit_mib,vram_used_mib,vram_total_mib,gpu_util_pct,gpu_temp_c" | Set-Content $monPath
+"elapsed_s,ws_mib,private_mib,free_ram_mib,free_commit_mib,vram_used_mib,vram_total_mib,gpu_util_pct,gpu_temp_c,fps,ms_per_frame,draws" | Set-Content $monPath
 
 $exitedEarly = $false
 $exitCode = 0
@@ -255,13 +256,19 @@ try {
             }
         }
         $t = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+        $fpsNow = $null; $msNow = $null; $drawsNow = $null
+        $caption = $pInfo.MainWindowTitle
+        if ($caption -match '(\d+)\s+fps') { $fpsNow = [int]$Matches[1] }
+        if ($caption -match '([\d.]+)\s+ms/frame') { $msNow = [double]$Matches[1] }
+        if ($caption -match '(\d+)\s+draws/frame') { $drawsNow = [int]$Matches[1] }
         $row = [pscustomobject]@{
             elapsed_s = $t; ws_mib = $wsMiB; private_mib = $pmMiB
             free_ram_mib = $freeRamMiB; free_commit_mib = $freeCommitMiB
             vram_used_mib = $vUsed; vram_total_mib = $vTot; gpu_util_pct = $gUtil; gpu_temp_c = $gTemp
+            fps = $fpsNow; ms_per_frame = $msNow; draws = $drawsNow
         }
         $samples.Add($row) | Out-Null
-        "$t,$wsMiB,$pmMiB,$freeRamMiB,$freeCommitMiB,$vUsed,$vTot,$gUtil,$gTemp" | Add-Content $monPath
+        "$t,$wsMiB,$pmMiB,$freeRamMiB,$freeCommitMiB,$vUsed,$vTot,$gUtil,$gTemp,$fpsNow,$msNow,$drawsNow" | Add-Content $monPath
     }
     $exitedEarly = $proc.HasExited
     if ($exitedEarly) {
@@ -310,6 +317,11 @@ $minCommit  = ($samples | Measure-Object -Property free_commit_mib -Minimum).Min
 $peakVram   = ($samples | Where-Object { $null -ne $_.vram_used_mib } | Measure-Object -Property vram_used_mib -Maximum).Maximum
 $peakUtil   = ($samples | Where-Object { $null -ne $_.gpu_util_pct } | Measure-Object -Property gpu_util_pct -Maximum).Maximum
 $peakTemp   = ($samples | Where-Object { $null -ne $_.gpu_temp_c } | Measure-Object -Property gpu_temp_c -Maximum).Maximum
+$fpsValues  = @($samples | Where-Object { $null -ne $_.fps } | ForEach-Object { [double]$_.fps })
+$fpsMedian  = if ($fpsValues.Count) { ($fpsValues | Sort-Object)[[int]($fpsValues.Count / 2)] } else { $null }
+$msValues   = @($samples | Where-Object { $null -ne $_.ms_per_frame } | ForEach-Object { [double]$_.ms_per_frame })
+$msMedian   = if ($msValues.Count) { ($msValues | Sort-Object)[[int]($msValues.Count / 2)] } else { $null }
+$lastFpsRow = $samples | Where-Object { $null -ne $_.fps } | Select-Object -Last 1
 
 $verdict = 'PASS'
 $reasons = [System.Collections.Generic.List[string]]::new()
@@ -344,6 +356,10 @@ $summary = [ordered]@{
     peak_vram_mib = $peakVram
     peak_gpu_util_pct = $peakUtil
     peak_gpu_temp_c = $peakTemp
+    fps_median = $fpsMedian
+    ms_per_frame_median = $msMedian
+    fps_window_last = if ($lastFpsRow) { $lastFpsRow.fps } else { $null }
+    draws_window_last = if ($lastFpsRow) { $lastFpsRow.draws } else { $null }
     frames_logged = ($frameLines | Select-Object -Last 1).Line
     fps_last = ($fpsLines | Select-Object -Last 1).Line
     shader_cache_last = ($cacheLines | Select-Object -Last 1).Line
@@ -367,6 +383,9 @@ Write-Host ("Elapsed        : {0}s (exitedEarly={1}, code={2})" -f $elapsed, $ex
 Write-Host ("RAM Peak       : WS={0} MiB | Private={1} MiB | MinFreeRAM={2} MiB | MinCommit={3} MiB" -f $peakWs, $peakPriv, $minFreeRam, $minCommit)
 if ($null -ne $peakVram) {
     Write-Host ("GPU Peak       : VRAM={0} MiB | Util={1}% | Temp={2}C" -f $peakVram, $peakUtil, $peakTemp)
+}
+if ($null -ne $fpsMedian) {
+    Write-Host ("Window         : {0} fps median | {1} ms/frame | last {2} fps, {3} draws" -f $fpsMedian, $msMedian, $lastFpsRow.fps, $lastFpsRow.draws)
 }
 Write-Host ("Port 2 Patched : {0} sites (missed={1}) | Refused: {2} | Errors: {3} | Warns: {4} | Occluded: {5} | Pressure: {6}" -f $port2Lines.Count, $port2Missed.Count, $refusedLines.Count, $errorLines.Count, $warnLines.Count, $occludedHits.Count, $pressureHits.Count)
 if ($summary.frames_logged)     { Write-Host ("Last Frame     : {0}" -f $summary.frames_logged) }
