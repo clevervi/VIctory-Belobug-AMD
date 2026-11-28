@@ -20,6 +20,7 @@ use windows::core::Interface;
 
 use super::edit::{self, Clamp, RESULTS};
 use super::gpu::{self, Seen, Worker};
+use super::present;
 use super::snap::read_sub;
 use super::states::{
     self, COMMON, COPY_DEST, COPY_SOURCE, DEPTH_WRITE, RENDER_TARGET, RESOLVE_DEST, States,
@@ -89,6 +90,9 @@ pub struct Options {
     pub pace: f64,
     /// The card kept awake meanwhile (`crate::host::awake`).
     pub awake: bool,
+    /// Each loop's frame presented on a window of its own, for tools that
+    /// take a frame by its presents (Nsight Graphics' GPU Trace).
+    pub present: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
     /// The last command that runs (list, command); after it only barriers.
@@ -131,6 +135,7 @@ impl Default for Options {
             wait_lists: false,
             pace: 0.0,
             awake: false,
+            present: false,
             only: None,
             until: None,
             skip_shaders: Vec::new(),
@@ -3165,9 +3170,27 @@ impl Player {
     pub fn run(&mut self, o: &Options) -> Result<Report> {
         let mut made = self.prepare(o)?;
         let _awake = if o.awake { crate::host::awake::start(&self.device, || true) } else { None };
+        let mut presenter = match (o.present, self.frame.presents.last()) {
+            (true, Some(p)) => Some(present::Presenter::new(
+                &self.worker.queue,
+                p.width,
+                p.height,
+                "victory replay",
+            )?),
+            (true, None) => {
+                made.1
+                    .notes
+                    .push("present: the capture has no presented picture".into());
+                None
+            }
+            (false, _) => None,
+        };
         let mut stamps = Vec::new();
         for _ in 0..o.loops.max(1) {
             stamps.push(self.once(o, &mut made)?);
+            if let Some(presenter) = presenter.as_mut() {
+                presenter.present()?;
+            }
         }
         self.finish(o, made, &stamps)
     }

@@ -88,6 +88,10 @@ pub(crate) struct Replay {
     /// Keep the card's clocks up meanwhile (VICTORY_CARD_AWAKE=1).
     #[arg(long)]
     awake: bool,
+    /// Present each loop on a window of its own: tools that take a frame by
+    /// its presents (Nsight Graphics' GPU Trace) need one.
+    #[arg(long)]
+    present: bool,
     /// The system's breadcrumbs after every command (VICTORY_D3D12_DRED=light).
     #[arg(long)]
     breadcrumbs: bool,
@@ -289,6 +293,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         wait_lists: r.wait_lists,
         pace: r.pace,
         awake: r.awake,
+        present: r.present,
         only,
         until,
         skip_shaders: r.skip_shader,

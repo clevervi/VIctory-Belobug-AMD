@@ -74,6 +74,7 @@ with the presented one.
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
+| `--present` | presents each loop on a window of its own: tools that take a frame by its presents, as Nsight Graphics' GPU Trace does, need one |
 | `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
 | `--debug-layer` | D3D12's debug layer; its errors in the report, and each one in the log as it comes (a run that loses the device ends before the report) |
 | `VICTORY_REPLAY_SAY=1` (environment) | each step of loading the capture, and each batch of its contents, said as it goes: where a run that loses the device stopped |
