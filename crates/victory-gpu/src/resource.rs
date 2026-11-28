@@ -8,6 +8,7 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use victory_formats::texture;
 
@@ -984,6 +985,38 @@ pub fn use_allocator(alloc: AllocRoutine, free: FreeRoutine) {
     let _ = ALLOCATOR.set((alloc, free));
 }
 
+/// Bytes of committed resources in host memory, live: the title's allocator's
+/// and ours. The title memory report reads them (`victory_hle`'s `xmem`).
+static TITLE_LIVE: AtomicUsize = AtomicUsize::new(0);
+static OURS_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes of committed resources the title's allocator gave out, live.
+pub fn title_memory_live() -> usize {
+    TITLE_LIVE.load(Ordering::Relaxed)
+}
+
+/// Bytes of committed resources from our own allocator, live.
+pub fn layer_memory_live() -> usize {
+    OURS_LIVE.load(Ordering::Relaxed)
+}
+
+/// Says the committed resources' memory as it grows (every 256 MiB): the
+/// title's allocator's and ours, which the memory model keeps apart.
+fn report() {
+    let live = TITLE_LIVE.load(Ordering::Relaxed) + OURS_LIVE.load(Ordering::Relaxed);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if live < NEXT.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT.store(live.saturating_add(256 << 20), Ordering::Relaxed);
+    tracing::info!(
+        title_mb = TITLE_LIVE.load(Ordering::Relaxed) >> 20,
+        ours_mb = OURS_LIVE.load(Ordering::Relaxed) >> 20,
+        live_mb = live >> 20,
+        "resource memory"
+    );
+}
+
 /// Maps the physical pages behind one range of title memory at another,
 /// `(to, from, len)` (`from` 0 unmaps); false on failure.
 pub type PageMapper = fn(u64, u64, u64) -> bool;
@@ -1040,6 +1073,8 @@ impl Memory {
         let attributes = resource_attributes(info, heap_kind);
         let ptr =
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
+        TITLE_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        report();
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
         Ok(Memory {
@@ -1067,6 +1102,8 @@ impl Memory {
             .ok_or(E_INVALIDARG)?;
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
+        OURS_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        report();
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
@@ -1084,9 +1121,15 @@ impl Memory {
 impl Drop for Memory {
     fn drop(&mut self) {
         match (self.attributes, ALLOCATOR.get()) {
-            (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
+            (Some(attributes), Some(&(_, free))) => {
+                TITLE_LIVE.fetch_sub(self.layout.size(), Ordering::Relaxed);
+                free(self.ptr.as_ptr().cast(), attributes);
+            }
             // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+            _ => {
+                OURS_LIVE.fetch_sub(self.layout.size(), Ordering::Relaxed);
+                unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+            }
         }
     }
 }

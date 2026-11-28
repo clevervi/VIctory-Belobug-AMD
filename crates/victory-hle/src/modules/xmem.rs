@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
@@ -49,6 +49,123 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// Live title memory by the path it came from, for the memory report and the
+/// optional cap: the general allocator's heap, the virtual commits and the
+/// title's own allocator hooks.
+static HEAP_LIVE: AtomicUsize = AtomicUsize::new(0);
+static VIRTUAL_LIVE: AtomicUsize = AtomicUsize::new(0);
+static HOOK_LIVE: AtomicUsize = AtomicUsize::new(0);
+/// The sizes of virtual commits by their base, and of hook allocations by
+/// their address (their frees do not say).
+static VIRTUAL_SIZES: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+static HOOK_SIZES: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
+/// The next live size at which to report (every 256 MiB of growth).
+static NEXT_REPORT: AtomicUsize = AtomicUsize::new(0);
+
+fn live() -> usize {
+    HEAP_LIVE.load(Ordering::Relaxed)
+        + VIRTUAL_LIVE.load(Ordering::Relaxed)
+        + HOOK_LIVE.load(Ordering::Relaxed)
+}
+
+/// The console's title memory, less what the title handed to the system.
+fn limit() -> usize {
+    let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed))
+}
+
+/// `VICTORY_TITLE_MEMORY_MB`: refuse title allocations past that many MiB, as
+/// the console would. Unset or 0: no cap (the report still says the limit).
+fn cap() -> Option<usize> {
+    static CAP: LazyLock<Option<usize>> = LazyLock::new(|| {
+        std::env::var("VICTORY_TITLE_MEMORY_MB")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb * MIB)
+    });
+    *CAP
+}
+
+fn exceeds(live: usize, size: usize, cap: usize) -> bool {
+    live.saturating_add(size) > cap
+}
+
+/// Whether an allocation of `size` bytes must fail (the cap is on and this
+/// would cross it): said at the first refusals and every 1,024th.
+fn over_cap(size: usize) -> bool {
+    let Some(cap) = cap() else {
+        return false;
+    };
+    let live = live();
+    if !exceeds(live, size, cap) {
+        return false;
+    }
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    let refused = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if refused <= 16 || refused.is_multiple_of(1024) {
+        tracing::warn!(
+            size_mb = size >> 20,
+            live_mb = live >> 20,
+            cap_mb = cap >> 20,
+            refused,
+            "title memory over its budget: allocation refused"
+        );
+    }
+    true
+}
+
+/// Says the title's live memory as it grows (every 256 MiB), with the
+/// resources the GPU side gave out of the title's allocator and of ours.
+fn report() {
+    let live = live();
+    let next = NEXT_REPORT.load(Ordering::Relaxed);
+    if live < next {
+        return;
+    }
+    NEXT_REPORT.store(live.saturating_add(256 * MIB), Ordering::Relaxed);
+    tracing::info!(
+        heap_mb = HEAP_LIVE.load(Ordering::Relaxed) >> 20,
+        virtual_mb = VIRTUAL_LIVE.load(Ordering::Relaxed) >> 20,
+        hook_mb = HOOK_LIVE.load(Ordering::Relaxed) >> 20,
+        resource_mb = victory_gpu::resource::title_memory_live() >> 20,
+        layer_mb = victory_gpu::resource::layer_memory_live() >> 20,
+        live_mb = live >> 20,
+        limit_mb = limit() >> 20,
+        cap_mb = cap().map_or(0, |cap| cap >> 20),
+        "title memory"
+    );
+}
+
+fn track_virtual(base: usize, size: usize) {
+    VIRTUAL_LIVE.fetch_add(size, Ordering::Relaxed);
+    *VIRTUAL_SIZES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(base)
+        .or_insert(0) += size;
+}
+
+/// Gives back what [`track_virtual`] counted: a whole reservation
+/// (`MEM_RELEASE`) or part of it (`MEM_DECOMMIT`).
+fn untrack_virtual(base: usize, size: usize, kind: u32) {
+    let mut sizes = VIRTUAL_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    if kind & MEM_RELEASE != 0 {
+        if let Some(size) = sizes.remove(&base) {
+            VIRTUAL_LIVE.fetch_sub(size, Ordering::Relaxed);
+        }
+    } else if kind & MEM_DECOMMIT != 0
+        && let Some(left) = sizes.get_mut(&base)
+    {
+        let taken = size.min(*left);
+        *left -= taken;
+        VIRTUAL_LIVE.fetch_sub(taken, Ordering::Relaxed);
+        if *left == 0 {
+            sizes.remove(&base);
+        }
+    }
+}
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -119,6 +236,10 @@ pub extern "system" fn XMemVirtualAlloc(
         }
         protect = PAGE_NOACCESS;
     }
+    let committing = kind & MEM_COMMIT != 0;
+    if committing && !placeholder && over_cap(size) {
+        return std::ptr::null_mut();
+    }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
@@ -178,6 +299,10 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() && !placeholder {
+        if committing {
+            track_virtual(at as usize, size);
+            report();
+        }
         victory_gpu::title_memory_allocated(at as usize, size);
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
@@ -303,9 +428,21 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
+            if over_cap(size) {
+                return std::ptr::null_mut();
+            }
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            let at = alloc(size, attributes);
+            if !at.is_null() {
+                HOOK_LIVE.fetch_add(size, Ordering::Relaxed);
+                HOOK_SIZES
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(at as usize, size);
+                report();
+            }
+            at
         }
     }
 }
@@ -315,6 +452,13 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {
+            if let Some(size) = HOOK_SIZES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(address as usize))
+            {
+                HOOK_LIVE.fetch_sub(size, Ordering::Relaxed);
+            }
             // SAFETY: the title's own routine of this type.
             let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
             free(address, attributes)
@@ -336,6 +480,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    if over_cap(size) {
+        return std::ptr::null_mut();
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -346,6 +493,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
+    HEAP_LIVE.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -353,6 +501,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        report();
         user.cast()
     }
 }
@@ -366,11 +515,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            untrack_virtual(address as usize, 0, MEM_RELEASE);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        HEAP_LIVE.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -1987,10 +2138,32 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        untrack_virtual(address as usize, size, kind);
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
+}
+
+/// The title's own `VirtualAlloc`: the commits are title memory like
+/// [`XMemVirtualAlloc`]'s, and the same budget caps them.
+extern "system" fn title_virtual_alloc(
+    address: *const c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    let committing = kind & MEM_COMMIT != 0;
+    if committing && over_cap(size) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the title's own arguments.
+    let at = unsafe { VirtualAlloc(address, size, kind, protect) };
+    if !at.is_null() && committing {
+        track_virtual(at as usize, size);
+        report();
+    }
+    at
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1998,6 +2171,7 @@ pub(crate) fn module() -> HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -2027,6 +2201,14 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    #[test]
+    fn the_budget_refuses_only_past_it() {
+        assert!(!exceeds(0, 8 * MIB, 8 * MIB));
+        assert!(exceeds(1, 8 * MIB, 8 * MIB));
+        assert!(exceeds(8 * MIB, 1, 8 * MIB));
+        assert!(!exceeds(7 * MIB, MIB, 8 * MIB));
     }
 
     #[test]
