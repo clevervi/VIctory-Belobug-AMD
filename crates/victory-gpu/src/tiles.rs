@@ -737,6 +737,7 @@ mod tests {
     use windows::core::{Interface, s};
 
     use super::*;
+    use std::ffi::c_void;
     use crate::host::{compile, transition, warp_adapter};
 
     const SIDE: u32 = 1024;
@@ -1582,5 +1583,139 @@ void look() {
         assert!(!changed && waiting);
         assert!(!tiled.has_tiles(0));
         assert_eq!(tiled.given_bytes(), 0);
+    }
+
+    /// A reserved **buffer** takes a tile of the pool, a copy to it lands,
+    /// and a readback reads the bytes whole: the page pool's buffers can
+    /// live in the card's tiles instead of in a copy in host memory.
+    #[test]
+    #[ignore = "on a device with tiled resources: run it by name with --ignored --nocapture"]
+    fn a_reserved_buffer_takes_tiles() {
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("no adapter with tiled resources of tier 2; skipped");
+            return;
+        };
+        let staging = rig.buffer(
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            TILE,
+        );
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a live upload buffer, mapped for the write.
+        unsafe { staging.Map(0, None, Some(&mut ptr)).unwrap() };
+        // SAFETY: the mapping of `TILE` bytes; freed by the unmap below.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), TILE as usize) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        // SAFETY: the write is done and the buffer stays live.
+        unsafe { staging.Unmap(0, None) };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: TILE,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut reserved: Option<ID3D12Resource> = None;
+        // SAFETY: plain reserved buffer creation on the rig's device.
+        unsafe {
+            rig.device
+                .CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved)
+                .unwrap();
+        }
+        let reserved = reserved.unwrap();
+        // A buffer's tiles come from a heap the runtime lets buffers use
+        // (`ALLOW_ONLY_BUFFERS`); the textures' pool says only textures.
+        let heap_desc = D3D12_HEAP_DESC {
+            SizeInBytes: TILE,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut made: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation of a heap of one buffer tile.
+        unsafe {
+            rig.device
+                .CreateHeap::<ID3D12Heap>(&raw const heap_desc, &raw mut made)
+                .unwrap();
+        }
+        let heap = made.unwrap();
+        let at = D3D12_TILED_RESOURCE_COORDINATE {
+            X: 0,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let size = D3D12_TILE_REGION_SIZE {
+            NumTiles: 1,
+            ..Default::default()
+        };
+        let flags = [D3D12_TILE_RANGE_FLAG_NONE];
+        let starts = [0u32];
+        let counts = [1u32];
+        // SAFETY: the reserved buffer and the heap are live; the three
+        // arrays live through the call and their one count is the region.
+        unsafe {
+            rig.queue.UpdateTileMappings(
+                &reserved,
+                1,
+                Some(&at),
+                Some(&size),
+                &heap,
+                1,
+                Some(flags.as_ptr()),
+                Some(starts.as_ptr()),
+                Some(counts.as_ptr()),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        }
+        rig.check("the buffer's tile given");
+        let readback = rig.buffer(
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_FLAG_NONE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            TILE,
+        );
+        rig.run(|list| {
+            // SAFETY: the list; the resources live; the states move as the
+            // barriers say (the readback was made as a copy destination).
+            unsafe {
+                list.ResourceBarrier(&[transition(
+                    &reserved,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.CopyBufferRegion(&reserved, 0, &staging, 0, TILE);
+                list.ResourceBarrier(&[transition(
+                    &reserved,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&readback, 0, &reserved, 0, TILE);
+            }
+        });
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a live readback buffer, mapped for the read.
+        unsafe { readback.Map(0, None, Some(&mut ptr)).unwrap() };
+        // SAFETY: the whole mapped range is read below; the unmap follows.
+        let got = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), TILE as usize) };
+        for (i, b) in got.iter().enumerate() {
+            assert_eq!(*b, (i % 251) as u8, "byte {i}");
+        }
+        // SAFETY: the read is done and the buffer stays live.
+        unsafe { readback.Unmap(0, None) };
+        rig.step = "the reserved buffer";
+        rig.check("the end");
+        eprintln!("reserved buffer of {TILE} bytes: one tile given, the copy read back whole");
     }
 }
