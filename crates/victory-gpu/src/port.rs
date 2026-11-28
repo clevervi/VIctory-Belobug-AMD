@@ -78,6 +78,15 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `VICTORY_PORT_POOL=1`: the page pool's views too, above the 32-bit heap.
+/// The low heap's pages are one stretch of a section that was made
+/// committed; a pool view's section is reserved (its pages come from the
+/// page mapper), and the host may refuse it. Off: only the 32-bit heap.
+pub(crate) fn pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_POOL").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
     start: u64,
@@ -103,9 +112,15 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or anywhere for the page pool with [`pool`].
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    if len == 0 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    if end <= LOW { on() } else { pool() }
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
