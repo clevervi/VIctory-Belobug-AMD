@@ -1655,39 +1655,56 @@ pub(crate) fn probe_view_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
-        let fits = |count: u32| {
-            // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-                host.device
-                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            };
-            made.is_ok()
-        };
-        let twins = raw_twins() && fits(2 * RAW_TWINS);
-        if twins {
-            victory_shader::emit::set_raw_views(RAW_TWINS);
+        let (null, twins) = view_limits(&host.device);
+        if twins != 0 {
+            victory_shader::emit::set_raw_views(twins);
         }
-        // (The twins lie past the null slot.)
-        let views = if twins {
-            RAW_TWINS
-        } else if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
-        };
+        let views = null + 1;
         tracing::info!(
             views,
-            raw_twins = twins,
+            raw_twins = twins != 0,
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
-        victory_shader::emit::set_view_heap_limit(views - 1);
+        victory_shader::emit::set_view_heap_limit(null);
     });
 }
+
+/// The null slot of `device`'s view heaps and where their raw twins start
+/// (0: none), as [`probe_view_limit`] picks them for the game: `victory
+/// replay --retranslate` translates for this host with them.
+pub fn view_limits(device: &ID3D12Device) -> (u32, u32) {
+    let fits = |count: u32| {
+        // SAFETY: plain heap creation; the heap is released at once.
+        let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        };
+        made.is_ok()
+    };
+    // Only the heaps the choice needs are tried.
+    let wanted = raw_twins();
+    let fits_twins = wanted && fits(2 * RAW_TWINS);
+    let fits_uncapped = !fits_twins && fits(UNCAPPED_VIEWS);
+    pick_views(wanted, fits_twins, fits_uncapped)
+}
+
+/// The null slot and the raw twins' start (0: none) from whether raw twins
+/// are wanted and which heaps the host takes.
+fn pick_views(twins_wanted: bool, fits_twins: bool, fits_uncapped: bool) -> (u32, u32) {
+    if twins_wanted && fits_twins {
+        // (The twins lie past the null slot.)
+        (RAW_TWINS - 1, RAW_TWINS)
+    } else if fits_uncapped {
+        (UNCAPPED_VIEWS - 1, 0)
+    } else {
+        (PORTABLE_VIEWS - 1, 0)
+    }
+}
+
 
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
@@ -6542,6 +6559,19 @@ mod tests {
         assert_eq!(a.free.load(Relaxed), free, "another heap's identity gave the range back");
         a.release(a.id(), first, 2);
         assert_eq!(a.free.load(Relaxed), free + 2, "their own heap did not get the range back");
+    }
+
+    /// The null slot and the raw twins' start from what the host's heaps
+    /// take: raw twins only where wanted and a heap of 2^22 views fits; else
+    /// 2^21 views where they fit (AMD); else the portable 1,000,000 (NVIDIA).
+    #[test]
+    fn pick_views_follows_what_the_host_heaps_take() {
+        assert_eq!(pick_views(true, true, true), (RAW_TWINS - 1, RAW_TWINS));
+        assert_eq!(pick_views(true, true, false), (RAW_TWINS - 1, RAW_TWINS));
+        assert_eq!(pick_views(false, true, true), (UNCAPPED_VIEWS - 1, 0), "twins not wanted");
+        assert_eq!(pick_views(true, false, true), (UNCAPPED_VIEWS - 1, 0), "twins do not fit");
+        assert_eq!(pick_views(false, false, false), (999_999, 0));
+        assert_eq!(pick_views(true, false, false), (999_999, 0));
     }
 }
 

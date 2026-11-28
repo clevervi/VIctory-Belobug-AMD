@@ -26,6 +26,10 @@ pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
+/// What the game tells the translator of this host, for `victory replay
+/// --retranslate`.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use victory_gpu::view_limits;
 
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;

@@ -203,17 +203,17 @@ pub(crate) struct Replay {
     #[arg(long)]
     shaders_b: Option<PathBuf>,
     /// Only translate the capture's shaders, into this folder (for --shaders),
-    /// with the translator's settings of this run. Containers are looked up in
-    /// `containers` beside the capture, and first collected there from the
-    /// title's files.
+    /// for this PC's GPU as the game would, with the translator's settings of
+    /// this run. Containers are looked up in `containers` beside the capture,
+    /// and first collected there from the title's files.
     #[arg(long)]
     retranslate: Option<PathBuf>,
     /// With --retranslate: the view heap's null slot, and where raw twins of
-    /// views start, as the capture's shaders have them (0: none).
-    #[arg(long, default_value_t = 0)]
-    view_limit: u32,
-    #[arg(long, default_value_t = 0)]
-    raw_views: u32,
+    /// views start (0: none); unset: as the game picks them on this GPU.
+    #[arg(long)]
+    view_limit: Option<u32>,
+    #[arg(long)]
+    raw_views: Option<u32>,
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
@@ -433,8 +433,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     Ok(())
 }
 
-/// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
+/// Translates the capture's shaders into `into`, for this PC's GPU as the
+/// game would (`view_limit`, `raw_views`: given instead, 0 for none).
+fn retranslate(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    view_limit: Option<u32>,
+    raw_views: Option<u32>,
+) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
@@ -465,8 +471,17 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
-    victory_shader::emit::set_host_max_wave(64);
-    victory_shader::emit::set_host_rdna(true);
+    let host = victory_shader::emit::host::Host::new(false).map_err(anyhow::Error::msg).context("no D3D12 device")?;
+    // (The runtime's rule, `translation_caps`; not known: what the game is left with, 0 and false.)
+    let (max_wave, rdna) = host.translation_caps().unwrap_or((0, false));
+    // `VICTORY_HOST_RDNA=1` / `0`, as `translate` takes it: an experiment's
+    // float rules other than this GPU's (what the shortcuts would cost or save).
+    let rdna = std::env::var("VICTORY_HOST_RDNA").ok().map_or(rdna, |v| v.trim() == "1");
+    let (null, twins) = victory_hle::view_limits(&host.device);
+    let (view_limit, raw_views) = (view_limit.unwrap_or(null), raw_views.unwrap_or(twins));
+    println!("translated for max wave {max_wave}, rdna {rdna}, view limit {view_limit}, raw views {raw_views}");
+    victory_shader::emit::set_host_max_wave(max_wave);
+    victory_shader::emit::set_host_rdna(rdna);
     victory_shader::emit::set_view_heap_limit(view_limit);
     victory_shader::emit::set_raw_views(raw_views);
     let all: Vec<_> = wanted.iter().collect();
