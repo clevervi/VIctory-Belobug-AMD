@@ -171,19 +171,29 @@ pub struct Clamp {
 }
 
 /// The clamp passes of a list (`psos`: the clamp's pipelines), given places
-/// in the results from `next` on.
+/// in the results from `next` on. A capture recorded with the clamps in
+/// batches has passes of the same pipeline and root signature but no root
+/// constants (`crate::indirect::batch`): they are not clamps of their own,
+/// and are left out.
 pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Clamp> {
     let (mut bound, mut constants, mut to) = (NONE, [0u32; 6], None);
+    let mut clamp = false;
     let mut found = Vec::new();
     for (at, c) in cmds.iter().enumerate() {
         match c {
-            Cmd::Pipeline { pso } => bound = *pso,
+            Cmd::Pipeline { pso } => {
+                bound = *pso;
+                clamp = false;
+            }
             Cmd::Constants {
                 graphics: false,
                 param: 0,
                 offset,
                 values,
             } => {
+                // The clamp's own six, set after its pipeline; a batch's
+                // pass sets none.
+                clamp = psos.contains(&bound);
                 for (i, v) in values.iter().enumerate() {
                     if let Some(c) = constants.get_mut(*offset as usize + i) {
                         *c = *v;
@@ -198,7 +208,7 @@ pub fn find_clamps(cmds: &[Cmd], psos: &HashSet<u32>, next: &mut u64) -> Vec<Cla
                 va: Va::At { res, offset: 0 },
                 ..
             } => to = Some(*res),
-            Cmd::Dispatch { .. } if psos.contains(&bound) => {
+            Cmd::Dispatch { .. } if psos.contains(&bound) && clamp => {
                 if let Some(scratch) = to {
                     let bytes = u64::from(constants[1]) * u64::from(constants[2]);
                     found.push(Clamp {
@@ -395,16 +405,24 @@ pub fn batch_clamps(
     let mut out: Vec<Cmd> = Vec::with_capacity(cmds.len());
     let mut open: Option<Batch> = None;
     let (mut written, mut dirty, mut readable) = (true, true, false);
+    let mut clamp = false;
     let mut cmds = cmds.into_iter().peekable();
     while let Some(c) = cmds.next() {
         match &c {
-            // A clamp's own commands: its root signature and all it sets.
-            Cmd::RootSignature {
-                graphics: false, ..
-            } if matches!(cmds.peek(), Some(Cmd::Pipeline { pso }) if psos.contains(pso)) => {}
+            // A clamp's own commands: all it sets after its pipeline, which
+            // a capture's own batch pass does not (it has no root constants).
             Cmd::Pipeline { pso } => {
                 bound = *pso;
-                if !psos.contains(pso) {
+                clamp = psos.contains(pso)
+                    && matches!(
+                        cmds.peek(),
+                        Some(Cmd::Constants {
+                            graphics: false,
+                            param: 0,
+                            ..
+                        })
+                    );
+                if !clamp {
                     out.push(c);
                 }
             }
@@ -413,7 +431,7 @@ pub fn batch_clamps(
                 values,
                 offset,
                 ..
-            } if psos.contains(&bound) => {
+            } if clamp => {
                 for (i, v) in values.iter().enumerate() {
                     if let Some(c) = constants.get_mut(*offset as usize + i) {
                         *c = *v;
@@ -425,12 +443,12 @@ pub fn batch_clamps(
                 param,
                 va: Va::At { res, offset },
                 ..
-            } if psos.contains(&bound) => {
+            } if clamp => {
                 if let Some(v) = views.get_mut(*param as usize) {
                     *v = (*res, *offset);
                 }
             }
-            Cmd::Dispatch { .. } if psos.contains(&bound) => {
+            Cmd::Dispatch { .. } if clamp => {
                 done.clamps += 1;
                 let (source, offset) = views[1];
                 clamps.insert(
@@ -950,5 +968,120 @@ mod tests {
         let plain = vec![pso(1), go(), barriers(&[uav(0)])];
         let (out, done) = batch_clamps(plain.clone(), &clamps, &compute, 99, false, &mut Vec::new());
         assert_eq!((out, done), (plain, Batched::default()));
+    }
+
+    #[test]
+    fn captured_batch_passes_are_left_alone() {
+        // A capture recorded with VICTORY_INDIRECT_BATCH has passes of the
+        // clamp pipeline with seven root views and no root constants: they
+        // are not a clamp of their own, and every command of theirs stays.
+        let single = vec![
+            barriers(&[uav(0), moved(5, 0x200, 8)]),
+            Cmd::RootSignature {
+                graphics: false,
+                root: 8,
+            },
+            pso(9),
+            Cmd::Constants {
+                graphics: false,
+                param: 0,
+                offset: 0,
+                values: vec![2, 12, 1, 0, 0, 0],
+            },
+            Cmd::RootView {
+                graphics: false,
+                kind: 2,
+                param: 1,
+                va: Va::At { res: 70, offset: 0 },
+            },
+            Cmd::RootView {
+                graphics: false,
+                kind: 2,
+                param: 2,
+                va: Va::At { res: 70, offset: 0 },
+            },
+            Cmd::RootView {
+                graphics: false,
+                kind: 3,
+                param: 3,
+                va: Va::At { res: 5, offset: 0 },
+            },
+            Cmd::RootView {
+                graphics: false,
+                kind: 3,
+                param: 4,
+                va: Va::At { res: 6, offset: 0 },
+            },
+            go(),
+            barriers(&[moved(5, 8, 0x200)]),
+            pso(1),
+            Cmd::Indirect {
+                signature: 1,
+                most: 1,
+                args: 5,
+                at: 0,
+                count: 0,
+                count_at: 0,
+            },
+        ];
+        let mut batch = vec![
+            Cmd::RootSignature {
+                graphics: false,
+                root: 9,
+            },
+            pso(9),
+        ];
+        for (param, res) in [(0, 70), (1, 70), (2, 70), (3, 70), (4, 7), (5, 99), (6, 6)] {
+            batch.push(Cmd::RootView {
+                graphics: false,
+                kind: if param < 5 { 2 } else { 3 },
+                param,
+                va: Va::At { res, offset: 0 },
+            });
+        }
+        batch.extend([
+            go(),
+            barriers(&[moved(99, 8, 0x200)]),
+            pso(1),
+            Cmd::Indirect {
+                signature: 1,
+                most: 1,
+                args: 99,
+                at: 0,
+                count: 0,
+                count_at: 0,
+            },
+        ]);
+        let mut list = vec![pso(1), go()];
+        list.extend(single);
+        list.extend(batch);
+        let (out, done) = batch_clamps(
+            list,
+            &HashSet::from([9]),
+            &HashSet::from([1]),
+            98,
+            false,
+            &mut Vec::new(),
+        );
+        assert_eq!((done.clamps, done.batches, done.jobs), (1, 1, 1));
+        // The capture's pass is there, with its execution reading its scratch.
+        let passes = out
+            .iter()
+            .filter(|c| matches!(c, Cmd::Pipeline { pso: 9 }))
+            .count();
+        assert_eq!(passes, 1);
+        assert!(out.iter().any(|c| matches!(
+            c,
+            Cmd::Indirect {
+                args: 99,
+                at: 0,
+                ..
+            }
+        )));
+        let made = out
+            .iter()
+            .filter(|c| matches!(c, Cmd::Pipeline { pso: BATCH }))
+            .count();
+        assert_eq!(made, 1);
     }
 }
