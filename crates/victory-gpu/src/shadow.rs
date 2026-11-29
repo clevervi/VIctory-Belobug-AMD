@@ -3236,6 +3236,26 @@ pub(crate) fn pages_now() -> (u64, u64, u64) {
     crate::resource::pages_of(&ranges)
 }
 
+/// For the memory line with `VICTORY_TILE_PAGES=1`: how many live windows
+/// are one run of consecutive pages of one section, and their bytes: the
+/// ones a card side could read in place with no host copy.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn runs_now() -> (u64, u64) {
+    if !crate::resource::pages_counted() {
+        return (0, 0);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    for shadow in map.values() {
+        if seen.insert(Arc::as_ptr(shadow) as usize) {
+            ranges.push((shadow.start, shadow.len));
+        }
+    }
+    drop(map);
+    crate::resource::pages_runs(&ranges)
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}

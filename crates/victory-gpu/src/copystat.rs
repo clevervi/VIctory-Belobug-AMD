@@ -959,6 +959,14 @@ fn log_memory() {
                     mb(distinct * (64 << 10)),
                 );
             }
+            let (runs, bytes) = crate::shadow::runs_now();
+            if runs > 0 {
+                tracing::info!(
+                    "live windows that are one run of one section: {} ({:.0} MB), the ones a card side can read in place",
+                    runs,
+                    mb(bytes),
+                );
+            }
         }
     }
     tracing::info!(

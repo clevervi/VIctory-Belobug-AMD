@@ -1127,6 +1127,33 @@ pub(crate) fn pages_of(ranges: &[(u64, u64)]) -> (u64, u64, u64) {
     (pages, distinct.len() as u64, unmapped)
 }
 
+/// How many of `ranges` are one run of consecutive pages of one section,
+/// and their bytes: the ones a card side can read in place, with no copy of
+/// the title's memory kept.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pages_runs(ranges: &[(u64, u64)]) -> (u64, u64) {
+    let Some(walk) = PAGE_WALKER.get().copied() else {
+        return (0, 0);
+    };
+    let mut runs = 0u64;
+    let mut bytes = 0u64;
+    for &(start, len) in ranges {
+        let ids = walk(start, len);
+        let Some(first) = ids.first().copied().flatten() else {
+            continue;
+        };
+        if ids
+            .iter()
+            .enumerate()
+            .all(|(k, id)| *id == Some((first.0, first.1 + k as u64)))
+        {
+            runs += 1;
+            bytes += (ids.len() as u64) * (64 << 10);
+        }
+    }
+    (runs, bytes)
+}
+
 /// Allocation attributes for resource memory: allocator id, page size
 /// (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment as log2
 /// (bits 24-28) and memory type (bits 29-32: write-combined for GPU-only
