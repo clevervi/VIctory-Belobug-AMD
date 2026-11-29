@@ -1,2 +1,8 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# The watch and refresh tests share global state and timing assumptions; in
+# parallel the full suite flakes. Single-threaded by default; a caller can
+# still pass `--test-threads=N` to override it.
+[env]
+RUST_TEST_THREADS = "1"
