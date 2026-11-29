@@ -9,7 +9,10 @@
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_INDIRECT_ARGUMENT_DESC, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
-    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_ROOT_CONSTANTS, D3D12_ROOT_DESCRIPTOR,
+    D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    D3D12_SHADER_VISIBILITY_ALL,
 };
 
 /// The dwords of one record: the constant, then the three group counts.
@@ -47,7 +50,7 @@ pub(crate) fn signature_desc(
 
 /// The producer: `count` records of `[id, 1, 1, 1]` (16 bytes) at once.
 pub(crate) const PRODUCER: &str = r#"
-#define RS "UAV(u0), RootConstants(b0, num32BitConstants = 1)"
+#define RS "RootConstants(b0, num32BitConstants = 1), UAV(u0)"
 RWByteAddressBuffer records : register(u0);
 cbuffer Count : register(b0) { uint count; };
 [RootSignature(RS)]
@@ -91,6 +94,48 @@ pub(crate) fn ids_written(output: &[u32], count: u32) -> bool {
     ids == (0..count).collect::<Vec<_>>()
 }
 
+/// The root signature's parameters: the record's constant first, then the
+/// output UAV, the order the shaders' root signatures name.
+pub(crate) fn root_parameters() -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 1,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+/// The root signature's description: no samplers, no flags. The parameters
+/// must live through the serializer's call.
+pub(crate) fn root_signature_desc(
+    params: &[D3D12_ROOT_PARAMETER; 2],
+) -> D3D12_ROOT_SIGNATURE_DESC {
+    D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 2,
+        pParameters: params.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +165,19 @@ mod tests {
             assert!(source.contains("register(u0)"));
             assert!(source.contains("RootConstants(b0, num32BitConstants = 1)"));
         }
+    }
+
+    /// The root signature the serializer will take: the constant first, the
+    /// UAV second, no samplers.
+    #[test]
+    fn the_root_signature_names_the_constant_then_the_uav() {
+        let params = root_parameters();
+        assert_eq!(params[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(params[1].ParameterType, D3D12_ROOT_PARAMETER_TYPE_UAV);
+        let desc = root_signature_desc(&params);
+        assert_eq!(desc.NumParameters, 2);
+        assert_eq!(desc.pParameters, params.as_ptr());
+        assert_eq!(desc.NumStaticSamplers, 0);
     }
 
     /// The comparison the GPU test makes: the count, then each id once.
