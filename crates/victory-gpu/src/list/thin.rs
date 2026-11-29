@@ -362,6 +362,7 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    cost_line(frames);
 }
 
 #[inline]
@@ -445,6 +446,12 @@ macro_rules! plain {
             }
             true
         }
+        fn plain_name(op: u64) -> Option<&'static str> {
+            match op {
+                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
+                _ => None,
+            }
+        }
     };
 }
 
@@ -500,6 +507,81 @@ const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const CLEAR_UAV: u64 = after(17);
+
+/// Ops the cost table has room for (`VICTORY_CMD_COST=1`).
+const OPS: usize = 96;
+/// Count and nanoseconds of each op since the last line.
+static COST_COUNT: [AtomicU64; OPS] = [const { AtomicU64::new(0) }; OPS];
+static COST_NS: [AtomicU64; OPS] = [const { AtomicU64::new(0) }; OPS];
+
+fn cost_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CMD_COST").is_some_and(|v| v == "1"))
+}
+
+/// Notes the time one translated op took (nothing when the cost line is off).
+#[inline]
+fn note_cost(op: u64, started: Option<std::time::Instant>) {
+    let Some(started) = started else {
+        return;
+    };
+    let at = (op as usize).min(OPS - 1);
+    COST_COUNT[at].fetch_add(1, Relaxed);
+    COST_NS[at].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+fn op_name(op: u64) -> &'static str {
+    if let Some(name) = plain_name(op) {
+        return name;
+    }
+    match op {
+        RESET => "reset",
+        CLOSE => "close",
+        UPLOAD => "upload",
+        BARRIER => "barrier",
+        BARRIER_GROUPS => "barrier_groups",
+        VIEWPORTS => "viewports",
+        SCISSORS => "scissors",
+        BLEND_FACTOR => "blend_factor",
+        HEAPS => "heaps",
+        COMPUTE_CONSTANTS => "compute_constants",
+        GRAPHICS_CONSTANTS => "graphics_constants",
+        INDEX_BUFFER => "index_buffer",
+        VERTEX_BUFFERS => "vertex_buffers",
+        TARGETS => "targets",
+        CLEAR_RTV => "clear_rtv",
+        CLEAR_DSV => "clear_dsv",
+        COPY_TEXTURE => "copy_texture",
+        CLEAR_UAV => "clear_uav",
+        _ => "other",
+    }
+}
+
+/// The most expensive list ops since the last line; the counters start again.
+fn cost_line(frames: f64) {
+    if !cost_on() {
+        return;
+    }
+    let mut rows: Vec<(u64, u64, usize)> = (0..OPS)
+        .filter_map(|at| {
+            let ns = COST_NS[at].swap(0, Relaxed);
+            let count = COST_COUNT[at].swap(0, Relaxed);
+            (count > 0).then_some((ns, count, at))
+        })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+    let total: u64 = rows.iter().map(|row| row.0).sum();
+    let parts: Vec<String> = rows
+        .iter()
+        .take(12)
+        .map(|&(ns, count, at)| format!("{} {count} {:.1} ms", op_name(at as u64), ns as f64 / 1e6 / frames))
+        .collect();
+    tracing::info!(
+        "list commands by cost per frame (VICTORY_CMD_COST=1): {:.1} ms of translation; {}",
+        total as f64 / 1e6 / frames,
+        parts.join(", ")
+    );
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -754,6 +836,7 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let cost = cost_on();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -773,7 +856,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        let started = cost.then(std::time::Instant::now);
         if run_plain(op, list, w) {
+            note_cost(op, started);
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -864,6 +949,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+        note_cost(op, started);
     }
     (calls, closed)
 }
