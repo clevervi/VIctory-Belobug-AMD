@@ -28,6 +28,8 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+#[cfg(all(windows, test))]
+mod gpu_driven;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
