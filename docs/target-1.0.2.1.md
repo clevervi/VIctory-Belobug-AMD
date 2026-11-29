@@ -456,7 +456,14 @@ target\release\victory.exe inspect <game_dir>\game_scarlett_master.exe
 target\release\victory.exe census --missing
 target\release\victory.exe shader-info <game_dir>\shaders.rpf
 Get-FileHash <game_dir>\game_scarlett_master.exe -Algorithm SHA256
+scripts\verify-target.ps1 -Exe <game_dir>\game_scarlett_master.exe
 ```
+
+`scripts\verify-target.ps1` reads the executable from `-Exe`, `-GameDir`, or
+`[paths].game_dir` in `victory.toml`, sets `VICTORY_TEST_EXE`, and runs
+`verify_target`. That test checks the known BLAKE3 and the 17 byte signatures;
+without `VICTORY_TEST_EXE` it skips, so no game file is needed by the
+repository.
 
 The signature check is a PE section-table walk plus the expected bytes already
 in `descriptor_sites.rs`, `frame_rate.rs` and `resolution.rs`; it needs no
