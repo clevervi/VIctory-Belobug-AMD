@@ -45,6 +45,37 @@ pub(crate) fn signature_desc(
     }
 }
 
+/// The producer: `count` records of `[id, 1, 1, 1]` (16 bytes) at once.
+pub(crate) const PRODUCER: &str = r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), UAV(u0), RootConstants(b0, num32BitConstants = 1)"
+RWByteAddressBuffer records : register(u0);
+cbuffer Count : register(b0) { uint count; };
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void produce(uint3 at : SV_DispatchThreadID) {
+    if (at.x < count) {
+        records.Store(at.x * 16, at.x);
+        records.Store(at.x * 16 + 4, 1);
+        records.Store(at.x * 16 + 8, 1);
+        records.Store(at.x * 16 + 12, 1);
+    }
+}
+"#;
+
+/// The worker: writes its root constant and bumps a counter.
+pub(crate) const WORKER: &str = r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(b0, num32BitConstants = 1), UAV(u0)"
+RWByteAddressBuffer output : register(u0);
+cbuffer Id : register(b0) { uint id; };
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void work() {
+    uint at;
+    output.InterlockedAdd(0, 1, at);
+    output.Store((at + 1) * 4, id);
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,5 +93,17 @@ mod tests {
         assert_eq!(desc.ByteStride, 16);
         assert_eq!(desc.NumArgumentDescs, 2);
         assert_eq!(desc.pArgumentDescs, signature.as_ptr());
+    }
+
+    /// The shaders the next step compiles: their entry points, their output
+    /// buffers and the root constants the records carry.
+    #[test]
+    fn the_shaders_name_their_entries_and_bindings() {
+        for (source, entry) in [(PRODUCER, "void produce("), (WORKER, "void work(")] {
+            assert!(source.contains(entry));
+            assert!(source.contains("RWByteAddressBuffer"));
+            assert!(source.contains("register(u0)"));
+            assert!(source.contains("RootConstants(b0, num32BitConstants = 1)"));
+        }
     }
 }
