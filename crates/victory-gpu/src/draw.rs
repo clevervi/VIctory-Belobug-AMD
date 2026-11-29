@@ -4193,6 +4193,7 @@ pub(crate) mod indirect_cost {
             calls as f64 / frames,
             parts.join(", ")
         );
+        crate::gpu_driven_port::line(frames);
     }
 }
 
@@ -4304,6 +4305,8 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        let stores = p.stages.iter().any(|stage| stage.translated().stores);
+        crate::gpu_driven_port::note(max, count.is_some(), stores);
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the
