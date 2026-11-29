@@ -1755,6 +1755,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        let mut bmark = indirect_cost::start();
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -1801,6 +1802,7 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        indirect_cost::tick(5, &mut bmark);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1984,9 +1986,11 @@ impl State {
                 }
             }
         }
+        indirect_cost::tick(6, &mut bmark);
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        indirect_cost::tick(7, &mut bmark);
         true
     }
 
@@ -4103,13 +4107,16 @@ pub(crate) mod indirect_cost {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    pub(crate) const PHASES: usize = 5;
+    pub(crate) const PHASES: usize = 8;
     const NAMES: [&str; PHASES] = [
         "lookup",
         "arguments (refresh+clamp)",
         "prepare",
         "the host's ExecuteIndirect",
         "after (bookkeeping)",
+        "bind: heaps/root/pipeline",
+        "bind: the stages",
+        "bind: after the stages",
     ];
     static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     static COUNT: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
