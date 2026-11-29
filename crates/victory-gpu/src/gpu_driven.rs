@@ -47,7 +47,7 @@ pub(crate) fn signature_desc(
 
 /// The producer: `count` records of `[id, 1, 1, 1]` (16 bytes) at once.
 pub(crate) const PRODUCER: &str = r#"
-#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), UAV(u0), RootConstants(b0, num32BitConstants = 1)"
+#define RS "UAV(u0), RootConstants(b0, num32BitConstants = 1)"
 RWByteAddressBuffer records : register(u0);
 cbuffer Count : register(b0) { uint count; };
 [RootSignature(RS)]
@@ -64,7 +64,7 @@ void produce(uint3 at : SV_DispatchThreadID) {
 
 /// The worker: writes its root constant and bumps a counter.
 pub(crate) const WORKER: &str = r#"
-#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT), RootConstants(b0, num32BitConstants = 1), UAV(u0)"
+#define RS "RootConstants(b0, num32BitConstants = 1), UAV(u0)"
 RWByteAddressBuffer output : register(u0);
 cbuffer Id : register(b0) { uint id; };
 [RootSignature(RS)]
