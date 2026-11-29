@@ -3651,6 +3651,7 @@ impl State {
             if !selected_slot(&fresh, slot) {
                 continue;
             }
+            let mut gmark = cost.then(std::time::Instant::now);
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
             };
@@ -3755,6 +3756,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            indirect_cost::tick(15, &mut gmark);
             let mut tmark = cost.then(std::time::Instant::now);
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
@@ -4136,7 +4138,7 @@ pub(crate) mod indirect_cost {
         "table: allocation and title slots",
         "table slot: listed fast path",
         "table slot: made afresh",
-        "table: other",
+        "table: before the slots (hash, checks, entries)",
     ];
     static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     static COUNT: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
