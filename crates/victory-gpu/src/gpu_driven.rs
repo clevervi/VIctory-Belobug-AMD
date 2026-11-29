@@ -141,8 +141,8 @@ pub(crate) fn root_signature_desc(
 /// The bindless worker: picks the texture its `id` names from an unbounded
 /// descriptor array and writes the first texel's red, one byte.
 pub(crate) const BINDLESS: &str = r#"
-#define RS "RootConstants(b0, num32BitConstants = 1), UAV(u0), DescriptorTable(SRV(t0, numDescriptors = unbounded))"
-Texture2D<float4> textures[] : register(t0);
+#define RS "RootConstants(b0, num32BitConstants = 1), UAV(u0), DescriptorTable(SRV(t0, numDescriptors = 8))"
+ByteAddressBuffer sources[8] : register(t0);
 RWByteAddressBuffer output : register(u0);
 cbuffer Id : register(b0) { uint id; };
 [RootSignature(RS)]
@@ -150,8 +150,7 @@ cbuffer Id : register(b0) { uint id; };
 void work() {
     uint at;
     output.InterlockedAdd(0, 1, at);
-    float4 color = textures[id].Load(int3(0, 0, 0));
-    output.Store((at + 1) * 4, (uint)(color.x * 255.0 + 0.5));
+    output.Store((at + 1) * 4, sources[id].Load(0));
 }
 "#;
 
@@ -163,7 +162,7 @@ pub(crate) fn bindless_root_parameters(
 ) -> [D3D12_ROOT_PARAMETER; 3] {
     ranges[0] = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: u32::MAX,
+        NumDescriptors: 8,
         BaseShaderRegister: 0,
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
@@ -261,7 +260,7 @@ mod tests {
         assert_eq!(params.len(), 3);
         assert_eq!(params[2].ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
         assert_eq!(ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
-        assert_eq!(ranges[0].NumDescriptors, u32::MAX);
+        assert_eq!(ranges[0].NumDescriptors, 8);
         let desc = bindless_desc(&params);
         assert_eq!(desc.NumParameters, 3);
         assert_eq!(desc.pParameters, params.as_ptr());
@@ -270,8 +269,8 @@ mod tests {
     /// The bindless worker names the descriptor array and the table.
     #[test]
     fn the_bindless_worker_names_the_array_and_the_table() {
-        assert!(BINDLESS.contains("Texture2D<float4> textures[] : register(t0)"));
-        assert!(BINDLESS.contains("DescriptorTable(SRV(t0, numDescriptors = unbounded))"));
+        assert!(BINDLESS.contains("ByteAddressBuffer sources[8] : register(t0)"));
+        assert!(BINDLESS.contains("DescriptorTable(SRV(t0, numDescriptors = 8))"));
         assert!(BINDLESS.contains("void work("));
     }
 }

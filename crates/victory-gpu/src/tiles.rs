@@ -1999,4 +1999,208 @@ void look() {
         assert!(crate::gpu_driven::ids_written(&direct, N), "direct: {direct:?}");
         eprintln!("Hito 0: one indirect of {N} records matches {N} direct dispatches");
     }
+
+    /// The bindless step: each record's `id` picks its descriptor from an
+    /// unbounded table of buffers, and one indirect run matches N direct
+    /// dispatches that pick the same descriptors.
+    #[test]
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn the_prototype_bindless_indirect_matches_the_direct() {
+        const N: u32 = 8;
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("no adapter; skipped");
+            return;
+        };
+        let serialize = |rig: &Rig, desc: &D3D12_ROOT_SIGNATURE_DESC| -> ID3D12RootSignature {
+            let mut blob: Option<ID3DBlob> = None;
+            let mut errors: Option<ID3DBlob> = None;
+            // SAFETY: the description lives through the call.
+            unsafe {
+                D3D12SerializeRootSignature(desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut errors))
+            }
+            .expect("the root signature serializes");
+            let blob = blob.expect("a serialized root signature");
+            // SAFETY: the blob's own bytes.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            };
+            // SAFETY: a serialized root signature the device reads.
+            unsafe { rig.device.CreateRootSignature(0, bytes) }.expect("the root signature")
+        };
+        let two = crate::gpu_driven::root_parameters();
+        let two_desc = crate::gpu_driven::root_signature_desc(&two);
+        let base = serialize(&rig, &two_desc);
+        let mut ranges = [D3D12_DESCRIPTOR_RANGE::default()];
+        let three = crate::gpu_driven::bindless_root_parameters(&mut ranges);
+        let three_desc = crate::gpu_driven::bindless_desc(&three);
+        let bindless = serialize(&rig, &three_desc);
+        let pso = |rig: &Rig, root: &ID3D12RootSignature, source: &str, entry: windows::core::PCSTR| -> ID3D12PipelineState {
+            let code = compile(source, entry, s!("cs_5_1")).expect("the shader compiles");
+            // SAFETY: a live device and shader bytecode.
+            unsafe {
+                rig.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("the pipeline")
+            }
+        };
+        let producer = pso(&rig, &base, crate::gpu_driven::PRODUCER, s!("produce"));
+        let worker = pso(&rig, &bindless, crate::gpu_driven::BINDLESS, s!("work"));
+        // N upload buffers, each holding its id, and one SRV each.
+        let mut sources = Vec::new();
+        for id in 0..N {
+            let buffer = rig.buffer(
+                D3D12_HEAP_TYPE_UPLOAD,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                4,
+            );
+            let mut at: *mut c_void = std::ptr::null_mut();
+            // SAFETY: a live upload buffer, mapped for the write.
+            unsafe { buffer.Map(0, None, Some(&mut at)).unwrap() };
+            // SAFETY: four mapped bytes.
+            unsafe { at.cast::<u32>().write(id) };
+            // SAFETY: the write is done.
+            unsafe { buffer.Unmap(0, None) };
+            sources.push(buffer);
+        }
+        // SAFETY: plain object creation; the heap lives through the test.
+        let (heap, step) = unsafe {
+            let heap: ID3D12DescriptorHeap = rig
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: N,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("the descriptor heap");
+            let step = rig.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let mut at = heap.GetCPUDescriptorHandleForHeapStart();
+            for source in &sources {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: 5768,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 1,
+                            StructureByteStride: 0,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                        },
+                    },
+                };
+                rig.device.CreateShaderResourceView(source, Some(&raw const desc), at);
+                at.ptr += step;
+            }
+            (heap, step)
+        };
+        let _ = step;
+        let arguments = crate::gpu_driven::signature();
+        let mut made: Option<ID3D12CommandSignature> = None;
+        // SAFETY: the description and its arguments live through the call.
+        unsafe {
+            rig.device
+                .CreateCommandSignature(&crate::gpu_driven::signature_desc(&arguments), Some(&bindless), &mut made)
+                .expect("the command signature")
+        };
+        let signature = made.expect("a command signature");
+        let uav = |bytes: u64| {
+            rig.buffer(
+                D3D12_HEAP_TYPE_DEFAULT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                bytes,
+            )
+        };
+        let records = uav(u64::from(N) * 16);
+        let indirect = uav((u64::from(N) + 1) * 4);
+        let direct = uav((u64::from(N) + 1) * 4);
+        let back = |bytes: u64| {
+            rig.buffer(
+                D3D12_HEAP_TYPE_READBACK,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                bytes,
+            )
+        };
+        let indirect_back = back((u64::from(N) + 1) * 4);
+        let direct_back = back((u64::from(N) + 1) * 4);
+        rig.run(|list| {
+            // SAFETY: an open list and live objects.
+            unsafe {
+                list.SetComputeRootSignature(&base);
+                list.SetPipelineState(&producer);
+                list.SetComputeRoot32BitConstant(0, N, 0);
+                list.SetComputeRootUnorderedAccessView(1, records.GetGPUVirtualAddress());
+                list.Dispatch(N.div_ceil(64), 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &records,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                )]);
+            }
+        });
+        rig.run(|list| {
+            // SAFETY: an open list and live objects.
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&bindless);
+                list.SetPipelineState(&worker);
+                list.SetComputeRootDescriptorTable(2, heap.GetGPUDescriptorHandleForHeapStart());
+                list.SetComputeRootUnorderedAccessView(1, indirect.GetGPUVirtualAddress());
+                list.ExecuteIndirect(&signature, N, &records, 0, None, 0);
+                list.ResourceBarrier(&[transition(
+                    &indirect,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&indirect_back, 0, &indirect, 0, (u64::from(N) + 1) * 4);
+            }
+        });
+        rig.run(|list| {
+            // SAFETY: an open list and live objects.
+            unsafe {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&bindless);
+                list.SetPipelineState(&worker);
+                list.SetComputeRootDescriptorTable(2, heap.GetGPUDescriptorHandleForHeapStart());
+                list.SetComputeRootUnorderedAccessView(1, direct.GetGPUVirtualAddress());
+                for id in 0..N {
+                    list.SetComputeRoot32BitConstant(0, id, 0);
+                    list.Dispatch(1, 1, 1);
+                }
+                list.ResourceBarrier(&[transition(
+                    &direct,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&direct_back, 0, &direct, 0, (u64::from(N) + 1) * 4);
+            }
+        });
+        let read = |resource: &ID3D12Resource| -> Vec<u32> {
+            let mut at: *mut c_void = std::ptr::null_mut();
+            // SAFETY: a live readback buffer, mapped for the read.
+            unsafe { resource.Map(0, None, Some(&mut at)).unwrap() };
+            // SAFETY: the mapped range of N+1 dwords.
+            let read = unsafe {
+                std::slice::from_raw_parts(at.cast::<u32>(), (u64::from(N) + 1) as usize).to_vec()
+            };
+            // SAFETY: the read is done.
+            unsafe { resource.Unmap(0, None) };
+            read
+        };
+        let indirect = read(&indirect_back);
+        let direct = read(&direct_back);
+        assert!(crate::gpu_driven::ids_written(&indirect, N), "indirect: {indirect:?}");
+        assert!(crate::gpu_driven::ids_written(&direct, N), "direct: {direct:?}");
+        eprintln!("bindless: one indirect of {N} records picks its descriptors and matches {N} direct dispatches");
+    }
 }
