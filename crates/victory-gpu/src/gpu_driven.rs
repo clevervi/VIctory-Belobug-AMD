@@ -76,6 +76,21 @@ void work() {
 }
 "#;
 
+/// Whether `output` is the worker's: the count first, then the ids 0..count,
+/// each once, in the order the card ran them.
+pub(crate) fn ids_written(output: &[u32], count: u32) -> bool {
+    let n = count as usize;
+    if output.len() < n + 1 || output[0] != count {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    let mut ids = output[1..=n].to_vec();
+    ids.sort_unstable();
+    ids == (0..count).collect::<Vec<_>>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,5 +120,17 @@ mod tests {
             assert!(source.contains("register(u0)"));
             assert!(source.contains("RootConstants(b0, num32BitConstants = 1)"));
         }
+    }
+
+    /// The comparison the GPU test makes: the count, then each id once.
+    #[test]
+    fn the_written_ids_are_the_count_then_each_once() {
+        assert!(ids_written(&[3, 2, 0, 1], 3));
+        assert!(ids_written(&[1, 0], 1));
+        assert!(ids_written(&[0], 0));
+        assert!(!ids_written(&[2, 0, 0], 2), "an id twice");
+        assert!(!ids_written(&[3, 2, 0], 3), "an id missing");
+        assert!(!ids_written(&[2, 0, 1], 3), "the count differs");
+        assert!(!ids_written(&[], 0), "no count");
     }
 }
