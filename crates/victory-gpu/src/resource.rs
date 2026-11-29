@@ -1060,7 +1060,7 @@ pub fn use_page_walker(walker: PageWalker) {
 
 /// Whether host copies' pages are counted (`VICTORY_TILE_PAGES=1`; off by
 /// default).
-fn pages_counted() -> bool {
+pub(crate) fn pages_counted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TILE_PAGES").is_some_and(|v| v == "1"))
 }
@@ -1100,6 +1100,31 @@ pub(crate) fn note_pages(start: u64, len: u64) {
 pub(crate) fn pages_stats() -> (u64, u64, u64) {
     let seen = PAGES.lock().unwrap_or_else(|e| e.into_inner());
     (seen.0, seen.1.len() as u64, seen.2)
+}
+
+/// The pages of `ranges` now, the distinct physical pages behind them and
+/// the pages that show none: a live walk for the memory line.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pages_of(ranges: &[(u64, u64)]) -> (u64, u64, u64) {
+    let Some(walk) = PAGE_WALKER.get().copied() else {
+        return (0, 0, 0);
+    };
+    let mut pages = 0u64;
+    let mut unmapped = 0u64;
+    let mut distinct = std::collections::HashSet::new();
+    for &(start, len) in ranges {
+        let ids = walk(start, len);
+        pages += ids.len() as u64;
+        for id in ids {
+            match id {
+                Some(id) => {
+                    distinct.insert(id);
+                }
+                None => unmapped += 1,
+            }
+        }
+    }
+    (pages, distinct.len() as u64, unmapped)
 }
 
 /// Allocation attributes for resource memory: allocator id, page size

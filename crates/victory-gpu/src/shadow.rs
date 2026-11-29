@@ -3196,6 +3196,46 @@ pub(crate) fn memory() -> [u64; 6] {
     ]
 }
 
+/// For the memory line with `VICTORY_TILE_PAGES=1`: the pages of the host
+/// copies alive now (buffers, windows outside buffers, and the views' own
+/// copies), the distinct physical pages behind them and the pages that show
+/// none. Walked now, not at the copy's making: the title maps views late.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pages_now() -> (u64, u64, u64) {
+    if !crate::resource::pages_counted() {
+        return (0, 0, 0);
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values() {
+            if let Some(shadow) = &entry.shadow
+                && seen.insert(Arc::as_ptr(shadow) as usize)
+            {
+                ranges.push((shadow.start, shadow.len));
+            }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for shadow in map.values() {
+            if seen.insert(Arc::as_ptr(shadow) as usize) {
+                ranges.push((shadow.start, shadow.len));
+            }
+        }
+    }
+    {
+        let guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        for (shadow, _) in guard.1.values() {
+            if seen.insert(Arc::as_ptr(shadow) as usize) {
+                ranges.push((shadow.start, shadow.len));
+            }
+        }
+    }
+    crate::resource::pages_of(&ranges)
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}

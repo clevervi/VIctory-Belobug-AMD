@@ -948,6 +948,18 @@ fn log_memory() {
                 mb(pages.1 * (64 << 10)),
             );
         }
+        if crate::resource::pages_counted() {
+            let (pages, distinct, unmapped) = crate::shadow::pages_now();
+            if pages > 0 {
+                tracing::info!(
+                    "pages of the live host copies now: {} ({} show no mapped page); distinct physical pages behind them: {} ({:.0} MB at 64 KiB each)",
+                    pages,
+                    unmapped,
+                    distinct,
+                    mb(distinct * (64 << 10)),
+                );
+            }
+        }
     }
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
