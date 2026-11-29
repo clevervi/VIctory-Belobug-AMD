@@ -3604,6 +3604,7 @@ impl State {
         compute: bool,
     ) -> Few<(u8, u32), 16> {
         let mut fresh = [0u64; 4];
+        let cost = indirect_cost::on();
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
@@ -3754,6 +3755,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
+            let mut tmark = cost.then(std::time::Instant::now);
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -3774,6 +3776,7 @@ impl State {
                     host.slot_tabled(title + k);
                 }
             }
+            indirect_cost::tick(12, &mut tmark);
             let list_views = crate::descriptor::host::list_views();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -3783,6 +3786,7 @@ impl State {
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
+                let mut smark = cost.then(std::time::Instant::now);
                 let index = first + k;
                 let is_half = !group.half.is_empty() && group.half.binary_search(&(k * 8)).is_ok();
                 // A view this list has made before: its descriptor copied,
@@ -3826,6 +3830,7 @@ impl State {
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
+                    indirect_cost::tick(13, &mut smark);
                     continue;
                 }
                 let used = group.entry(k);
@@ -3838,6 +3843,7 @@ impl State {
                                 Some(shadow) => {
                                     if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
                                         crate::port_cbv::in_place(size);
+                                        indirect_cost::tick(14, &mut smark);
                                         continue;
                                     }
                                     crate::port_cbv::copied(false);
@@ -3847,6 +3853,7 @@ impl State {
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null_constant(index);
+                            indirect_cost::tick(14, &mut smark);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
@@ -3888,6 +3895,7 @@ impl State {
                         }
                     }
                 }
+                indirect_cost::tick(14, &mut smark);
             }
             made.push((slot, first * 32));
         }
@@ -4111,7 +4119,7 @@ pub(crate) mod indirect_cost {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    pub(crate) const PHASES: usize = 12;
+    pub(crate) const PHASES: usize = 16;
     const NAMES: [&str; PHASES] = [
         "lookup",
         "arguments (refresh+clamp)",
@@ -4125,6 +4133,10 @@ pub(crate) mod indirect_cost {
         "bind stage: memory and writes",
         "bind stage: root constants",
         "bind stage: root views and UAVs",
+        "table: allocation and title slots",
+        "table slot: listed fast path",
+        "table slot: made afresh",
+        "table: other",
     ];
     static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     static COUNT: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
