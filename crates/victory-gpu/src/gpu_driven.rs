@@ -32,6 +32,19 @@ pub(crate) fn signature() -> [D3D12_INDIRECT_ARGUMENT_DESC; 2] {
     [constant, dispatch]
 }
 
+/// The command signature's description: sixteen bytes a record, two
+/// arguments. The caller keeps `args` alive until the device has made it.
+pub(crate) fn signature_desc(
+    args: &[D3D12_INDIRECT_ARGUMENT_DESC; 2],
+) -> windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_SIGNATURE_DESC {
+    windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: (RECORD_WORDS * std::mem::size_of::<u32>()) as u32,
+        NumArgumentDescs: 2,
+        pArgumentDescs: args.as_ptr(),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +58,9 @@ mod tests {
         let signature = signature();
         assert_eq!(signature[0].Type, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT);
         assert_eq!(signature[1].Type, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH);
+        let desc = signature_desc(&signature);
+        assert_eq!(desc.ByteStride, 16);
+        assert_eq!(desc.NumArgumentDescs, 2);
+        assert_eq!(desc.pArgumentDescs, signature.as_ptr());
     }
 }
