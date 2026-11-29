@@ -234,27 +234,37 @@ The extension is `.ttpf`; the files live in `data\ttdb` (44 files) and under
 
 The reader (RVA `0xf435f0`) checks the first 0x10 bytes, reads the magic at
 +0, a 32-bit chunk count at +4, a 40-bit unpacked size at +8, and copies
-`count` 8-byte chunk entries from +0x10; the 16 bytes that follow the table are
-copied to the object. The public `ttpf-spec` (Kaitai and SPEC.md, MIT; merged
-from 0x52504639 and ttpf-viewer) models the same magic/count/size but places
-the chunk table at +0x18 and reads each entry as file end (bits 0..25, times
-0x100), next codec (bits 26..29: 0 raw, 1..7 BCPack BC1..BC7, 8 zlib),
-unpacked end (bits 30..51, times 0x1000) and an unknown high field. The
-reader's `memcpy` from +0x10 is ground truth for this build; read that way,
-the bytes at +0x10 behave like the first chunk's file end (they equal the ETPF
-page position), which supports the chunk model but not the +0x18 offset. Read
-the public spec's way, the first entry is at +0x18 and its file end is a
-different value; the conflict is unresolved. The exact entry split remains
-unconfirmed. The reader's caller
-at `0x28c9cd0` loads a list of paths, calls the reader for each and stores the
-objects; it does not parse the entries. The single-file loader `0x28c8be0`
-sits in a small function table at RVA `0x62fdaa8` (a destructor at -0x8 and a
-size getter at +0x18 that returns `[object+8]`); none of those parse the chunk
-entries, and the batch loader has no direct call or file reference, so it is
-dispatched indirectly. The table consumer is a later loader stage, not
-decompiled. The title reads the packs; the port sees the textures the title
-creates from them, and `victory-formats` owns the GPU layouts and BCPack
-streams.
+`count` 8-byte chunk entries from **+0x10**; the 16 bytes that follow the table
+are copied to the object. The chunk model, tested against the runtime and all
+57 packs, resolves to:
+
+| bits | field | meaning |
+|---:|---|---|
+| 0..25 | `file_end` | end of the chunk in the file, times 0x100 |
+| 26..29 | `codec` | storage of the **next** chunk: 0 raw, 1..7 BCPack BC1..BC7, 8 zlib |
+| 30..51 | `unpacked_end` | end of the chunk in the unpacked stream, times 0x1000 |
+| 52..63 | unknown | likely a checksum; not used here |
+
+Chunk 0 covers the RDS5 header/table itself and ends where the ETPF block
+starts; the ETPF magic is at chunk 0's `file_end`; chunk 1 is the ETPF block
+and the later chunks are surfaces. The last chunk's `file_end` equals the file
+size and its `unpacked_end` equals the declared unpacked size, for every one of
+the 57 packs. Example `pack\core_restofworld\data\ttdb\peds\ttdb_peds.ttpf`:
+24,529,408 bytes on disk, 59,908,096 unpacked, 549 chunks, codecs 482 zlib,
+63 BCPack BC1, 3 BCPack BC7 and 1 raw; chunk 0 ends at 0x1200 where `ETPF`
+starts, and the last chunk ends at 24,529,408 / 59,908,096. The public
+`ttpf-spec` (Kaitai and SPEC.md, MIT; merged from 0x52504639 and ttpf-viewer)
+gets the header fields and the chunk bit layout right but starts the table at
++0x18; the runtime and all 57 files put it at +0x10, so the spec is off by one
+chunk.
+
+The reader's caller at `0x28c9cd0` loads a list of paths, calls the reader for
+each and stores the objects; the single-file loader `0x28c8be0` sits in a
+small function table at RVA `0x62fdaa8` (a destructor at -0x8 and a size getter
+at +0x18 that returns `[object+8]`). None of those parses the chunk entries;
+the later loader stage consumes the tables. The title reads the packs; the
+port sees the textures the title creates from them, and `victory-formats` owns
+the GPU layouts and BCPack streams.
 
 ### RPF archives
 
@@ -416,6 +426,11 @@ from direct PE work:
   functions, the RPF object's vtable methods at `0x1462fd890` and the RDS5
   batch loader at `0x28c9cd0`; it confirmed the behaviour and the object/vtable
   layout without a full auto-analysis.
+* Frida, read-only, on a running `victory.exe` (prepared image
+  `victory-image-b99f876b74d4a77f.dll`): RPF/RDS5 hooks; the RDS5 tables read
+  at +0x10 matched the files for the sampled packs, and the RPF objects carried
+  the archive size at +0x28. No game bytes or code are reproduced from the
+  trace.
 * A byte scan and entropy over `gameos.xvd`, and a read of the `.xbld`
   sections: the high-entropy/no-ASCII result and the GDK build strings above.
 * A PE reader that maps RVAs through the section table and compares the
@@ -429,9 +444,6 @@ What remains open:
   public spec and our header parse matches it, but the decrypted entries are
   not reproduced here. A tool that wants them can use the public decryptor with
   key material from the user's own executable; the port does not need them.
-* The RDS5 chunk-entry split: the reader copies the table from +0x10 while the
-  public spec puts it at +0x18; the first entry supports the chunk model but
-  not the offset. The consumer that would settle it is a later loader stage.
 * `gameos.xvd` contents; the first MiB is high-entropy and has no ASCII
   signature, so it is compressed/encrypted or a raw virtual-disk stream.
 * The exact used/unused split of the 26,503 shader containers; the run's
