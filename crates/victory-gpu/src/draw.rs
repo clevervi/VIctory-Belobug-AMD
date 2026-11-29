@@ -4098,6 +4098,72 @@ impl State {
     }
 }
 
+/// Phases of one indirect execution's translation (`VICTORY_CMD_COST=1`).
+pub(crate) mod indirect_cost {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(crate) const PHASES: usize = 5;
+    const NAMES: [&str; PHASES] = [
+        "lookup",
+        "arguments (refresh+clamp)",
+        "prepare",
+        "the host's ExecuteIndirect",
+        "after (bookkeeping)",
+    ];
+    static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+    static COUNT: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_CMD_COST").is_some_and(|v| v == "1"))
+    }
+
+    pub(crate) fn start() -> Option<std::time::Instant> {
+        on().then(std::time::Instant::now)
+    }
+
+    pub(crate) fn called() {
+        if on() {
+            CALLS.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Ends a phase at `at` and begins the next.
+    pub(crate) fn tick(at: usize, mark: &mut Option<std::time::Instant>) {
+        let Some(previous) = *mark else {
+            return;
+        };
+        let now = std::time::Instant::now();
+        NS[at].fetch_add(now.duration_since(previous).as_nanos() as u64, Relaxed);
+        COUNT[at].fetch_add(1, Relaxed);
+        *mark = Some(now);
+    }
+
+    pub(crate) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let calls = CALLS.swap(0, Relaxed);
+        if calls == 0 {
+            return;
+        }
+        let parts: Vec<String> = (0..PHASES)
+            .map(|at| {
+                let ns = NS[at].swap(0, Relaxed);
+                let count = COUNT[at].swap(0, Relaxed);
+                format!("{} {:.1} ms ({count} calls)", NAMES[at], ns as f64 / 1e6 / frames)
+            })
+            .collect();
+        tracing::info!(
+            "indirect executions by phase per frame (VICTORY_CMD_COST=1): {:.0} calls; {}",
+            calls as f64 / frames,
+            parts.join(", ")
+        );
+    }
+}
+
 impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
@@ -4191,6 +4257,8 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
+        let mut mark = indirect_cost::start();
+        indirect_cost::called();
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -4295,6 +4363,7 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
+        indirect_cost::tick(0, &mut mark);
         let windowed = windows()
             && !ordered
             && kind != DISPATCH
@@ -4371,6 +4440,7 @@ impl State {
                 (bounded, 0)
             }
         };
+        indirect_cost::tick(1, &mut mark);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -4381,6 +4451,7 @@ impl State {
             why("prepare failed");
             return false;
         }
+        indirect_cost::tick(2, &mut mark);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -4402,6 +4473,7 @@ impl State {
                 counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
             )
         };
+        indirect_cost::tick(3, &mut mark);
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4418,6 +4490,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        indirect_cost::tick(4, &mut mark);
         true
     }
 }

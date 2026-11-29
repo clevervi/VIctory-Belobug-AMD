@@ -581,6 +581,7 @@ fn cost_line(frames: f64) {
         total as f64 / 1e6 / frames,
         parts.join(", ")
     );
+    crate::draw::indirect_cost::line(frames);
 }
 
 /// The bytes of `count` things at `items` (none if null).
