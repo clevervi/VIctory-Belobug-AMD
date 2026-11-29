@@ -877,7 +877,7 @@ pub(crate) fn status() {
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
     use windows::Win32::Graphics::Dxgi::Common::*;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::{Interface, s};
@@ -1803,5 +1803,57 @@ void look() {
         rig.step = "the reserved buffer";
         rig.check("the end");
         eprintln!("reserved buffer of {TILE} bytes: one tile given, the copy read back whole");
+    }
+
+    /// The prototype's root signature and its two pipelines make on the
+    /// device: the indirect test's first device step.
+    #[test]
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn the_prototype_root_signature_and_pipelines_make() {
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("no adapter; skipped");
+            return;
+        };
+        let params = crate::gpu_driven::root_parameters();
+        let desc = crate::gpu_driven::root_signature_desc(&params);
+        let mut blob: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: the description and its parameters live through the call.
+        unsafe {
+            D3D12SerializeRootSignature(
+                &desc,
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                Some(&mut errors),
+            )
+        }
+        .expect("the root signature serializes");
+        let blob = blob.expect("a serialized root signature");
+        // SAFETY: the blob's own bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        };
+        // SAFETY: a serialized root signature the device reads.
+        let root: ID3D12RootSignature =
+            unsafe { rig.device.CreateRootSignature(0, bytes) }.expect("the root signature");
+        let producer = compile(crate::gpu_driven::PRODUCER, s!("produce"), s!("cs_5_1"))
+            .expect("the producer compiles");
+        let worker = compile(crate::gpu_driven::WORKER, s!("work"), s!("cs_5_1"))
+            .expect("the worker compiles");
+        for (entry, code) in [("produce", &producer), ("work", &worker)] {
+            // SAFETY: a live device and shader bytecode.
+            let pso: windows::core::Result<ID3D12PipelineState> = unsafe {
+                rig.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+            };
+            assert!(pso.is_ok(), "{entry}: {:?}", pso.err());
+        }
+        eprintln!("the prototype's root signature and both pipelines made");
     }
 }
