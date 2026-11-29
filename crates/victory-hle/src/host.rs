@@ -42,6 +42,8 @@ impl Default for HostPolicy {
             "api-ms-win-shcore-*",
             "msvcp_win.dll",
             "ole32.dll",
+            // C++/CX string allocation: vccorlib140 imports ordinals 4 and 6.
+            "oleaut32.dll",
             "advapi32.dll",
             "iphlpapi.dll",
             // The title's crash handler writes minidumps with it (loaded by name).
@@ -252,5 +254,16 @@ mod imp {
 mod imp {
     pub(super) fn resolve(_dll: &str, _symbol: &victory_pe::ImportSymbol) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::HostPolicy;
+
+    #[test]
+    fn oleaut32_is_host() {
+        assert!(HostPolicy::default().allows("oleaut32.dll"));
+        assert!(HostPolicy::default().allows("OLEAUT32.dll"));
     }
 }

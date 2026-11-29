@@ -147,6 +147,9 @@ Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
+The retail 1.0.2.1 dump: its build identities, archive inventory and the hook
+sites verified against it are in [docs/target-1.0.2.1.md](docs/target-1.0.2.1.md).
+
 ## What is different here
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
