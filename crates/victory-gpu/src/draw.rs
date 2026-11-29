@@ -1819,6 +1819,7 @@ impl State {
                 self.ambient_tables.clear();
                 self.ambient_tables.extend(made.iter().copied());
             }
+            indirect_cost::tick(8, &mut bmark);
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
@@ -1840,6 +1841,7 @@ impl State {
             } else {
                 None
             };
+            indirect_cost::tick(9, &mut bmark);
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -1879,6 +1881,7 @@ impl State {
                     }
                 }
             }
+            indirect_cost::tick(10, &mut bmark);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -1985,6 +1988,7 @@ impl State {
                     return false;
                 }
             }
+            indirect_cost::tick(11, &mut bmark);
         }
         indirect_cost::tick(6, &mut bmark);
         // Depth textures it writes through unordered access: their colour
@@ -4107,7 +4111,7 @@ pub(crate) mod indirect_cost {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    pub(crate) const PHASES: usize = 8;
+    pub(crate) const PHASES: usize = 12;
     const NAMES: [&str; PHASES] = [
         "lookup",
         "arguments (refresh+clamp)",
@@ -4117,6 +4121,10 @@ pub(crate) mod indirect_cost {
         "bind: heaps/root/pipeline",
         "bind: the stages",
         "bind: after the stages",
+        "bind stage: tables",
+        "bind stage: memory and writes",
+        "bind stage: root constants",
+        "bind stage: root views and UAVs",
     ];
     static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     static COUNT: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
