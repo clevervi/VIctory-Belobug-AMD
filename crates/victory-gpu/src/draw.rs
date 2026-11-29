@@ -3639,12 +3639,14 @@ impl State {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
         }
+        let mut dm = cost.then(std::time::Instant::now);
         for &(g, e) in &plan.direct {
             let group = &plan.groups[g];
             if !selected_slot(&fresh, group.slot) {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        indirect_cost::tick(16, &mut dm);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -4121,7 +4123,7 @@ pub(crate) mod indirect_cost {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-    pub(crate) const PHASES: usize = 16;
+    pub(crate) const PHASES: usize = 17;
     const NAMES: [&str; PHASES] = [
         "lookup",
         "arguments (refresh+clamp)",
@@ -4139,6 +4141,7 @@ pub(crate) mod indirect_cost {
         "table slot: listed fast path",
         "table slot: made afresh",
         "table: before the slots (hash, checks, entries)",
+        "table: direct entries",
     ];
     static NS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
     static COUNT: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
